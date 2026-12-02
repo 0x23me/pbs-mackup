@@ -8,7 +8,7 @@ import PackageDescription
 let package = Package(
     name: "pbs-mackup",
     // Keep in sync with LSMinimumSystemVersion in Scripts/bundle.sh.
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("15.0")],
     products: [
         .executable(name: "PBSMackup", targets: ["App"]),
         .executable(name: "pbs-mackup-run", targets: ["RunTool"]),

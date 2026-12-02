@@ -25,7 +25,7 @@ are left out.
 
 ## Install
 
-Apple silicon, macOS 26 or later, PBS 4.x.
+Apple silicon, macOS 15 or later, PBS 4.x.
 
 ```sh
 brew tap 0x23me/tap

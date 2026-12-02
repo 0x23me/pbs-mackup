@@ -8,10 +8,8 @@ git clone --recurse-submodules -b pbs-mackup https://github.com/0x23me/proxmox-b
 cd ../proxmox-backup-macos && git checkout "$(cat ../pbs-mackup/client.commit)" && just build
 ```
 
-The client's build needs Rust and Homebrew's `openssl@3`, `zstd` and `pkgconf`; its
-`README.macos.md` has the details. OpenSSL and zstd are linked into the client, so the app
-runs on a Mac without Homebrew. It then needs the macOS version Homebrew built them for,
-which is why the app asks for macOS 26.
+The client's build needs Rust; its `README.macos.md` has the details. It builds OpenSSL and
+zstd from source for macOS 15 and links them in, so the client runs on any Mac the app does.
 
 ```sh
 just run

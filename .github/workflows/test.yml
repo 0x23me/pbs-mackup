@@ -22,8 +22,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The app's minimum macOS, and the newest.
-        macos: [26, 27]
+        # Every macOS the app supports.
+        macos: [15, 26, 27]
     # Blacksmith: no secrets here, and their runners start at once.
     runs-on: blacksmith-6vcpu-macos-${{ matrix.macos }}
     timeout-minutes: 20
@@ -31,6 +31,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The release is built with Xcode 26; the macOS 15 image starts with an older one.
+      - name: Use Xcode 26
+        if: matrix.macos == 15
+        run: |
+          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | sort -V | tail -1)"
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
       - run: swift build
       # Tests take seconds, so 4 minutes means a hang; the next step then shows where (otherwise
       # it would only be killed at the job timeout).
