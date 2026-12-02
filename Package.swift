@@ -20,6 +20,7 @@ let package = Package(
         .executableTarget(name: "App", dependencies: ["PBSMackupKit"]),
         // RunTool is a dependency so that pbs-mackup-run is built before the tests that start it.
         .testTarget(name: "PBSMackupKitTests", dependencies: ["PBSMackupKit", "RunTool"]),
+        .testTarget(name: "AppTests", dependencies: ["App", "PBSMackupKit"]),
     ],
     swiftLanguageModes: [.v5]
 )
