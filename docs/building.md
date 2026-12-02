@@ -132,14 +132,16 @@ git push origin v0.1.1
 
 The release workflow (`.github/workflows/release.yml`) builds the client from `client.commit`,
 builds, signs and notarizes the app, creates the GitHub release `v0.1.1` with the zip (the tag's
-message as its notes) and puts the cask into the tap. Building the client runs other people's
-code (Homebrew's packages, the client's crates and their build scripts), so that is a job of its
-own, without secrets, which also checks the commit and the libraries of the client. The job
+message as its notes) and puts the cask into the tap, once the tests (`test.yml`) have passed on
+macOS 15, 26 and 27. All its jobs run on Blacksmith. Building the client runs other people's
+code (the client's crates and their build scripts, OpenSSL's among them), so that is a job of
+its own, without secrets, which also checks the commit, the macOS it is built for and the
+libraries of the client. The job
 that signs gets the binary and its SHA-256 from there, sets `PBS_MACKUP_CLIENT` to it and never
 starts it. The secrets the workflow needs are listed at its top. Its actions are pinned to
 commits; when one is moved on, take the newest release of each
-(`gh api repos/actions/checkout/releases/latest`). Homebrew's OpenSSL and zstd and the
-runner's compilers are not pinned; the release notes say which versions went in.
+(`gh api repos/actions/checkout/releases/latest`). OpenSSL and zstd are pinned in the client's
+`Cargo.lock`; the runner's compilers are not. The release notes say which versions went in.
 
 To make the same release on this Mac instead:
 
