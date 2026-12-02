@@ -2,9 +2,10 @@
 # release vX.Y.Z, and push the cask to 0x23me/homebrew-tap. An annotated tag's message becomes
 # the release notes.
 #
-# Three jobs on separate runners, because anything a job's code leaves running can tamper with
-# that job's later steps:
+# Four jobs on separate runners, because anything a job's code leaves running can tamper with
+# that job's later steps. The two without secrets run on Blacksmith, the other two on GitHub:
 #
+# `tests` is test.yml; `build` waits for it to pass.
 # `client` runs third-party code (Homebrew packages; 0x23me/proxmox-backup-macos with its crates
 #   and build scripts). No secrets, read-only. Builds the client, checks it (built from
 #   client.commit, links only system libraries, no rpath) and hands on the binary with its
@@ -39,10 +40,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tests:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
   client:
     # Homebrew's OpenSSL and zstd are linked in, built for the runner's macOS, so this must match
     # LSMinimumSystemVersion in bundle.sh.
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 120
     permissions:
       contents: read
@@ -127,8 +133,8 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: client
-    # Same image as `client` (whose libraries it ships) and the tests.
+    needs: [tests, client]
+    # Same macOS as `client` (whose libraries it ships) and the tests.
     runs-on: macos-26
     timeout-minutes: 60
     permissions:

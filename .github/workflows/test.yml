@@ -1,12 +1,14 @@
-# Build and test on pushes to main and on PRs. No client or server needed: tests that launch
-# pbs-mackup-run use the debug build with a stub client. APFS snapshot tests stay off
-# (PBS_MACKUP_SNAPSHOT_TESTS) since they need Full Disk Access.
+# Build and test on pushes to main and on PRs, and for each release before it is signed (called
+# from release.yml). No client or server needed: tests that launch pbs-mackup-run use the debug
+# build with a stub client. APFS snapshot tests stay off (PBS_MACKUP_SNAPSHOT_TESTS) since they
+# need Full Disk Access.
 name: Test
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -17,8 +19,8 @@ concurrency:
 
 jobs:
   test:
-    # Same image as the release, i.e. the app's minimum macOS.
-    runs-on: macos-26
+    # The app's minimum macOS. Blacksmith: no secrets here, and their runners start at once.
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
