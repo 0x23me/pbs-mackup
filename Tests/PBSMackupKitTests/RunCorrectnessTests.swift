@@ -2,8 +2,7 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// When a run is due, when it reads everything, what it takes for the next one to build on,
-// what the sample check picks and forgives, whether a recorded run is still going, and the pause.
+// Scheduling, full reads, the sample check, liveness of a recorded run, and the pause.
 
 private func record(_ outcome: Outcome, at start: Date, took seconds: Double = 60, trigger: Trigger = .scheduled,
                     reason: String? = nil) -> RunRecord {
@@ -18,17 +17,17 @@ private func minutes(_ count: Double) -> TimeInterval { count * 60 }
 @Test func theIntervalCountsFromTheLastBackupNotFromTheLastTry() {
     let day = 24 * 60, start = Date(timeIntervalSince1970: 1_800_000_000)
     var state = State()
-    #expect(state.nextRun(intervalMinutes: day) == .distantPast)           // nothing yet: now
+    #expect(state.nextRun(intervalMinutes: day) == .distantPast)           // no history: due now
     state.finish(record(.success, at: start))
     #expect(state.nextRun(intervalMinutes: day) == start.addingTimeInterval(minutes(Double(day))))
 
-    // A day later the server is not reachable. Counted from that try, the next would be another day away.
+    // A day later the server is unreachable. Counting from that skip would wait another day.
     let turn = start.addingTimeInterval(minutes(Double(day)))
     state.finish(record(.skipped, at: turn, took: 5, reason: "The server pbs is not reachable."))
     #expect(state.nextRun(intervalMinutes: day) == turn)
-    #expect(Runner.isDue(state, intervalMinutes: day, now: turn.addingTimeInterval(minutes(5))))     // the next tick tries again
+    #expect(Runner.isDue(state, intervalMinutes: day, now: turn.addingTimeInterval(minutes(5))))     // next tick retries
 
-    // A run by hand that could not start does not bring the next scheduled one forward.
+    // A skipped manual run doesn't move the next scheduled run earlier.
     state.finish(record(.success, at: turn.addingTimeInterval(minutes(10))))
     state.finish(record(.skipped, at: turn.addingTimeInterval(minutes(20)), took: 5, trigger: .manual))
     #expect(!Runner.isDue(state, intervalMinutes: day, now: turn.addingTimeInterval(minutes(25))))
@@ -46,17 +45,17 @@ private func minutes(_ count: Double) -> TimeInterval { count * 60 }
         }
         return waits
     }
-    // A quarter of an hour after it ended, then twice as long each time, never more than the interval.
+    // Backoff: 15 min after the failure, doubling each time, capped at the interval.
     #expect(waits(intervalMinutes: 24 * 60, failures: 9) == [15, 30, 60, 120, 240, 480, 960, 1440, 1440])
     #expect(waits(intervalMinutes: 60, failures: 4) == [15, 30, 60, 60])
     #expect(waits(intervalMinutes: 5, failures: 2) == [5, 5])
 
-    // A failure never brings the next run forward: a run by hand failed ten minutes after a backup.
+    // A failure never moves the next run earlier, e.g. a manual run failing 10 min after a backup.
     var state = State()
     state.finish(record(.success, at: start))
     state.finish(record(.failed, at: start.addingTimeInterval(minutes(10)), trigger: .manual))
     #expect(state.nextRun(intervalMinutes: 60) == start.addingTimeInterval(minutes(60)))
-    // And a skip after a failure is tried again at once, as any skip is.
+    // A skip after a failure is retried on the next tick, like any skip.
     state.finish(record(.skipped, at: start.addingTimeInterval(minutes(60))))
     #expect(Runner.isDue(state, intervalMinutes: 60, now: start.addingTimeInterval(minutes(65))))
 }
@@ -71,7 +70,8 @@ private func minutes(_ count: Double) -> TimeInterval { count * 60 }
     #expect(state.nextRun(intervalMinutes: 60) == cancelled.addingTimeInterval(minutes(60)))
 }
 
-/// launchd's five-minute ticks over a stretch of time in which every run that is due fails.
+/// Simulates launchd's 5-minute ticks over `span` minutes where every due run fails.
+/// Returns the minutes of each run and of the first notice.
 private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int], notice: Int?) {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     var state = State(), notices = Notices(), runs: [Int] = [], notice: Int?
@@ -88,9 +88,9 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
 }
 
 @Test func threeFailuresInARowAreMostOfAnHourOfFailing() {
-    // With a backup a day the second try used to come a day later and the notice after two.
+    // With a daily interval, the retry must not wait a whole day (nor the notice two days).
     let daily = failing(intervalMinutes: 24 * 60, forMinutes: 24 * 60)
-    #expect(daily.runs == [0, 20, 55, 120, 245, 490, 975])       // seven tries in a day, not one and not 96
+    #expect(daily.runs == [0, 20, 55, 120, 245, 490, 975])       // 7 tries a day, not 1 and not 96
     #expect(daily.notice == 55)
     let hourly = failing(intervalMinutes: 60, forMinutes: 240)
     #expect(hourly.runs == [0, 20, 55, 120, 185])
@@ -102,10 +102,10 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
 @Test func aRunReadsEverythingOnceTheLastFullReadIsMoreThanAWeekOld() {
     let start = Date(timeIntervalSince1970: 1_800_000_000), day: TimeInterval = 24 * 3600
     var state = State()
-    #expect(Runner.fullReadOverdue(state, now: start) != nil)                                  // none on record
+    #expect(Runner.fullReadOverdue(state, now: start) != nil)                                  // never done
     state.lastFullRead = start
     #expect(Runner.fullReadOverdue(state, now: start.addingTimeInterval(6 * day)) == nil)
-    #expect(Runner.fullReadOverdue(state, now: start.addingTimeInterval(7 * day)) == nil)      // exactly a week is not more
+    #expect(Runner.fullReadOverdue(state, now: start.addingTimeInterval(7 * day)) == nil)      // exactly a week: not yet
     #expect(Runner.fullReadOverdue(state, now: start.addingTimeInterval(7 * day + 1)) != nil)
 }
 
@@ -117,7 +117,7 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
     try old.save(to: file)
     #expect(!String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("lastFullRead"))
     let state = State.load(from: file)
-    #expect(state.last == old.last)                 // the file was read, not replaced by an empty state
+    #expect(state.last == old.last)                 // decoded, not replaced by an empty state
     #expect(state.lastFullRead == nil)
     #expect(Runner.fullReadOverdue(state, now: Date()) != nil)
 }
@@ -132,13 +132,13 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
     defer { sleeper.terminate() }
     let pid = sleeper.processIdentifier
     #expect(Running.isProcess(pid, program: "sleep", startedBy: Date()))
-    #expect(!Running.isProcess(pid, program: "pbs-mackup-run", startedBy: Date()))                    // there, but another program
-    #expect(!Running.isProcess(pid, program: "sleep", startedBy: Date().addingTimeInterval(-3600)))   // younger than the run: it took the id over
+    #expect(!Running.isProcess(pid, program: "pbs-mackup-run", startedBy: Date()))                    // alive, but another program
+    #expect(!Running.isProcess(pid, program: "sleep", startedBy: Date().addingTimeInterval(-3600)))   // started after the run: reused pid
     sleeper.terminate()
     sleeper.waitUntilExit()
     #expect(!Running.isProcess(pid, program: "sleep", startedBy: Date()))
 
-    // What the app asked before, whether any process has that id, is true of this very test.
+    // `kill(pid, 0)` alone isn't enough: it succeeds for this test process too.
     let mine = Running(pid: getpid(), start: Date(), trigger: .manual, progress: Progress(step: .preparing, updated: Date()))
     #expect(kill(mine.pid, 0) == 0)
     #expect(!mine.isLive)
@@ -161,22 +161,21 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
         for _ in 0..<10 { seen.formUnion(SampleCheck.pick(in: root, count: 10, maxBytes: 1000, excludes: rules)) }
         return seen
     }
-    // Without the rules, which is what the picker knew before: files no backup made with them has.
-    // Never among them: the client's own list of rules at the top. A file whose name begins
-    // with a dash is: it is asked for with a slash in front, which makes it a path.
+    // Without rules, every file can be picked except the client's own `.pxarexclude-cli` at the
+    // root. `-rf` is fine: it's requested with a leading slash, so it's a path, not an option.
     #expect(seen([]) == Set(files).subtracting([".pxarexclude-cli"]))
-    // A name anywhere, a pattern, and a path from the top, which also covers what is below it.
+    // A bare name matches anywhere, a glob, and an anchored path that also covers its subtree.
     #expect(seen(["*.iso", "node_modules", "/Movies/Raw"]) == ["keep.txt", "code/app/main.swift", "Movies/cut.mov", "-rf"])
     #expect(SampleCheck.pick(in: root.appendingPathComponent("not there"), count: 10, maxBytes: 1000).isEmpty)
 }
 
 @Test func theSampleTakesNamesAndRulesAsTheyAreWritten() throws {
-    // An accent in one piece with its letter (ü), and as a character of its own after it (u, ¨).
-    // A folder keeps a name as it was made, and the client compares names and rules byte by byte.
+    // Precomposed (NFC) and decomposed (NFD) ü. The filesystem keeps names as created, and the
+    // client compares names and rules byte for byte.
     let whole = "\u{FC}", apart = "u\u{308}"
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-names-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
-    // Made with mkdir and open, which keep a name as it is given; Foundation would take the accents apart.
+    // Created with mkdir/open, which keep the bytes; Foundation would decompose them.
     let folders = ["Z\(whole)rich one", "Z\(apart)rich two", "\(apart)bung", "B\(whole)cher"]
     #expect(mkdir(root.path, 0o700) == 0)
     for folder in folders {
@@ -191,9 +190,9 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
         return seen
     }
     func files(_ folders: [String]) -> Set<[UInt8]> { Set(folders.map { Array("\($0)/file.txt".utf8) }) }
-    // Written either way a file is picked, under the name the folder has for it.
+    // Either form is picked, under its on-disk name.
     #expect(seen([]) == files(folders))
-    // A rule leaves out the name that is written as the rule is, and not the other.
+    // A rule only excludes the name with the same normalization.
     #expect(seen(["\(whole)bung", "B\(whole)cher"]) == files(["Z\(whole)rich one", "Z\(apart)rich two", "\(apart)bung"]))
 }
 
@@ -205,12 +204,12 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
     for rule in ["**/cache", "/code/**", "[!ab].txt", "./build", "a//b", "code/../build"] {
         #expect(!SampleCheck.canJudge(rule), "\(rule)")
     }
-    // Why not those: the client lets `/**/` stand for a single slash, takes `!` in a class as
-    // a character like any other, and reads `./build` as `build`.
+    // Why: the client lets `/**/` match a single slash, treats `!` in a bracket class as a
+    // literal, and reads `./build` as `build`.
     #expect(!LeaveOut.matches("/a/**/b", relative: "a/b"))
     #expect(!LeaveOut.matches("[!ab].txt", relative: "a.txt"))
     #expect(!LeaveOut.matches("./build", relative: "build"))
-    // A question mark is one byte, here as in the client.
+    // `?` matches one byte, as in the client.
     #expect(LeaveOut.matches("file-??.txt", relative: "file-é.txt"))
 }
 
@@ -224,18 +223,18 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
         try Data("x".utf8).write(to: url)
     }
     usleep(50_000)
-    let start = Date()          // the run begins,
+    let start = Date()          // run starts
     usleep(50_000)
-    // and while it reads the live folders, a folder with an old file in it is moved in.
+    // While it reads live folders, a folder holding an old file is moved in.
     try FileManager.default.moveItem(at: base.appendingPathComponent("elsewhere/moved"), to: root.appendingPathComponent("a/moved"))
     #expect(SampleCheck.mayBeAbsent("a/moved/old.txt", in: root, liveSince: start))
-    #expect(!SampleCheck.mayBeAbsent("a/b/file.txt", in: root, liveSince: start))     // was there all along, next to it
+    #expect(!SampleCheck.mayBeAbsent("a/b/file.txt", in: root, liveSince: start))     // there all along
     #expect(!SampleCheck.mayBeAbsent("other.txt", in: root, liveSince: start))
-    #expect(SampleCheck.mayBeAbsent("a/gone.txt", in: root, liveSince: start))        // there when picked, deleted since
-    // From a frozen snapshot nothing can have come later.
+    #expect(SampleCheck.mayBeAbsent("a/gone.txt", in: root, liveSince: start))        // deleted after being picked
+    // A frozen snapshot can't contain later changes.
     #expect(!SampleCheck.mayBeAbsent("a/moved/old.txt", in: root, liveSince: nil))
 
-    // A folder with rules of its own, which the client obeys and the picker does not read.
+    // A `.pxarexclude` the client obeys but the picker doesn't read.
     try Data("*.txt\n".utf8).write(to: root.appendingPathComponent("a/.pxarexclude"))
     #expect(SampleCheck.mayBeAbsent("a/b/file.txt", in: root, liveSince: nil))
     #expect(!SampleCheck.mayBeAbsent("other.txt", in: root, liveSince: nil))
@@ -243,8 +242,8 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
 
 // MARK: - The pause, and runs that end before a snapshot is taken
 
-/// A configuration whose server cannot be reached, so that a run ends as skipped before it takes
-/// a snapshot or starts a client: nothing connects to port 0, and the attempt fails at once.
+/// Config with an unreachable server (port 0 fails immediately), so a run is skipped before
+/// taking a snapshot or launching the client.
 private func unreachable(home: URL) -> Config {
     Config(repository: "test@pbs!mac@127.0.0.1:0:store", namespace: "test", backupID: "test-mac",
            sources: [home.appendingPathComponent("Source").path], frozenSnapshot: .required)
@@ -258,54 +257,31 @@ extension PrivateHomeTests {
         let config = unreachable(home: home)
 
         #expect(!Pause.isOn)
-        try Pause.set(true)                             // the app, also before there is a support folder
-        try Seal.set(config: config)                    // a run only goes by settings the app stored
+        try Pause.set(true)                             // works before the support folder exists
+        try Seal.set(config: config)                    // runs require a sealed config
         #expect(Pause.isOn)
-        #expect(Paths.paused.path.hasPrefix(Paths.support.path))
-        // The run tool writes its state as often as it likes: the pause is not in it.
+        #expect(Paths.paused.deletingLastPathComponent().path == Paths.guardedSupport.path)      // next to state, seal and logs
+        #expect(Paths.state.deletingLastPathComponent().path == Paths.guardedSupport.path && Paths.seal.deletingLastPathComponent().path == Paths.guardedSupport.path)
+        // The run tool rewrites the state file freely, so the pause must not live there.
         var state = State()
         state.finish(record(.success, at: Date().addingTimeInterval(-7200)))
         try state.save()
+        #expect(try FileManager.default.attributesOfItem(atPath: Paths.state.path)[.posixPermissions] as? Int == 0o600)
         state = State.load()
         #expect(Pause.isOn)
 
-        // A backup is due, but not while paused: the scheduled run does nothing at all.
+        // Due, but paused: a scheduled run does nothing.
         #expect(Runner(config: config, trigger: .scheduled).run() == .done)
         #expect(State.load() == state)
-        // One started by hand still runs, as far as it gets here.
+        // A manual run still runs (here up to the skip).
         #expect(Runner(config: config, trigger: .manual).run() == .done)
         #expect(State.load().last?.outcome == .skipped)
         #expect(State.load().last?.trigger == .manual)
-        #expect(Pause.isOn)                             // and leaves the pause as it is
+        #expect(Pause.isOn)                             // and keeps the pause
 
         try Pause.set(false)
-        try Pause.set(false)                            // nothing to remove is not an error
+        try Pause.set(false)                            // idempotent
         #expect(!Pause.isOn)
-    }
-
-    @Test func aPauseInTheStateFileIsWrittenForOlderVersionsAndNeverRead() throws {
-        let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-pause-\(UUID().uuidString)")
-        setenv("PBS_MACKUP_HOME", home.path, 1)
-        defer { unsetenv("PBS_MACKUP_HOME"); try? FileManager.default.removeItem(at: home) }
-        let config = unreachable(home: home)
-        try Seal.set(config: config)
-        func written() throws -> String { String(decoding: try Data(contentsOf: Paths.state), as: UTF8.self) }
-
-        // The versions 0.2 to 0.5 cannot read a state file without the field.
-        var old = State()
-        old.finish(record(.success, at: Date().addingTimeInterval(-7200)))
-        try old.save()
-        #expect(try written().contains(#""paused" : false"#))
-        // As a version before 0.2 left it, or as another program wrote it: paused, in the state file.
-        try Data(try written().replacingOccurrences(of: #""paused" : false"#, with: #""paused" : true"#).utf8).write(to: Paths.state)
-        #expect(State.load().last != nil && !State.load().paused)
-
-        // Nothing is paused by it: the run that was due is tried,
-        #expect(Runner(config: config, trigger: .scheduled).run() == .done)
-        #expect(!Pause.isOn)
-        #expect(State.load().last?.outcome == .skipped)
-        // and the field is `false` again.
-        #expect(try written().contains(#""paused" : false"#))
     }
 
     @Test func aRowOfSkipsIsOneRecordAndEveryTickTriesAgain() throws {
@@ -325,34 +301,32 @@ extension PrivateHomeTests {
         #expect(state.last?.reason == "The server 127.0.0.1 is not reachable.")
         #expect(state.history.count == 1)
         #expect(state.consecutiveFailures == 0)
-        // Not a day from now: the next tick tries again,
+        // The next tick retries, not a day later,
         #expect(Runner.isDue(state, intervalMinutes: config.interval, now: Date()))
-        // and when the reason is the same, it leaves the record and the file as they are.
+        // and a skip with the same reason doesn't touch the record or rewrite the file.
         let written = try fileNumber()
         for _ in 0..<3 { #expect(Runner(config: config, trigger: .scheduled).run() == .done) }
         #expect(State.load() == state)
         #expect(try fileNumber() == written)
 
-        // A run started by hand always leaves its record.
+        // A manual run always adds a record.
         #expect(Runner(config: config, trigger: .manual).run() == .done)
         state = State.load()
         #expect(state.history.map(\.trigger) == [.scheduled, .manual])
         #expect(try fileNumber() != written)
     }
 
-    /// A name reaches the client as it was given, byte for byte: from the app to the run tool,
-    /// and from the run tool to the client. Foundation's `Process` handed an accent in one piece
-    /// with its letter (as git, unzip or a browser write it) over as a letter and an accent
-    /// after it, and the client, which compares bytes, answered that there is no such path.
+    /// Paths must reach the client byte for byte, app -> run tool -> client. Foundation's `Process`
+    /// decomposed NFC names (as git, unzip or browsers write them), and the client, which compares
+    /// bytes, then reported no such path.
     @Test func aNameReachesTheClientAsItWasGiven() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-arguments-\(UUID().uuidString)")
         setenv("PBS_MACKUP_HOME", home.path, 1)
         defer { unsetenv("PBS_MACKUP_HOME"); try? FileManager.default.removeItem(at: home) }
         try Keychain.set(.token, Data("token".utf8))
         try Keychain.set(.encryptionKey, Data("key".utf8))
-        // A stand-in client that takes the key from standard input. It knows of one snapshot;
-        // asked for something in it, it notes its arguments as they are, one to a line, and
-        // has nothing.
+        // Fake client: reads the key from stdin, lists one snapshot, and for any other command
+        // writes its argv one per line and returns nothing.
         let standIn = home.appendingPathComponent("client"), noted = home.appendingPathComponent("arguments")
         try Data(#"""
             #!/bin/sh
@@ -368,13 +342,12 @@ extension PrivateHomeTests {
         try config.save()
         func arrived() throws -> [[UInt8]] { try Data(contentsOf: noted).split(separator: 0x0A).map { Array($0) } }
 
-        // Zürich and Bücher with ü in one piece. Swift calls the two ways of writing equal; their bytes are not.
+        // NFC ü. Swift treats NFC and NFD strings as equal; their bytes differ.
         let path = "Z\u{FC}rich/B\u{FC}cher", given = Array("/\(path)".utf8)
         #expect(Array(path.utf8) != Array(path.decomposedStringWithCanonicalMapping.utf8))
         let snapshot = "host/test-mac/1970-01-01T00:00:01Z"
 
-        // From the run tool to the client: a folder to list, an item to restore, and the
-        // folder of an item whose versions are asked for.
+        // Run tool -> client: list, restore, and versions.
         let client = try Client(config: config)
         #expect(try client.list(snapshot: snapshot, archive: "Downloads.pxar", path: path).isEmpty)
         #expect(try arrived().contains(given))
@@ -385,8 +358,8 @@ extension PrivateHomeTests {
         #expect(try client.versions(archive: "Downloads.pxar", path: path + "/x").isEmpty)
         #expect(try arrived().contains(given))
 
-        // From the app to the run tool and on to the client, started the way `RunTool.call` in
-        // the app starts it. Only ever the debug build, which keeps to PBS_MACKUP_HOME.
+        // App -> run tool -> client, launched like `RunTool.call` does. Debug build only, since it
+        // honours PBS_MACKUP_HOME.
         let tool = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/debug/pbs-mackup-run")
         let environment = ProcessInfo.processInfo.environment.merging(["PBS_MACKUP_HOME": home.path]) { $1 }
@@ -405,13 +378,13 @@ extension PrivateHomeTests {
     var config = Config(repository: "test@pbs!mac@127.0.0.1:0:store", namespace: "test", backupID: "test-mac",
                         sources: ["/Users/me"])
     let manifest = URL(fileURLWithPath: "/cache/settings.json")
-    // Mac Settings is a beta feature, off unless switched on: then only the folders go up.
+    // Mac Settings (beta) is off by default: only the folders are backed up.
     #expect(Runner.backupArguments(config: config, root: "/mnt", changed: nil, manifest: manifest).prefix(3)
             == ["backup", "me.pxar:/mnt/Users/me", "--backup-id"])
     config.macSettings = true
     let arguments = Runner.backupArguments(config: config, root: "/mnt", changed: nil, manifest: manifest)
     #expect(arguments.prefix(3) == ["backup", "me.pxar:/mnt/Users/me", "settings.conf:/cache/settings.json"])
-    // Without a manifest the backup goes on as before.
+    // No manifest: backup proceeds without it.
     #expect(!Runner.backupArguments(config: config, root: "/mnt", changed: nil, manifest: nil).contains { $0.hasPrefix("settings.conf") })
 }
 

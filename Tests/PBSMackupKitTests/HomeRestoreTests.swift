@@ -40,7 +40,7 @@ private let listed = [
     let locked = root.appendingPathComponent("locked.txt").path
     FileManager.default.createFile(atPath: locked, contents: Data("x".utf8))
 
-    // An owner as another Mac knew them, next to the group everyone that every Mac knows.
+    // A user UUID from another Mac, next to `everyone`, which every Mac knows.
     let stranger = UUID()
     for path in [dropBox, locked] {
         #expect(tool("/bin/chmod", ["+a", "everyone deny delete", path]).status == 0)
@@ -59,12 +59,12 @@ private let listed = [
     }
     chflags(locked, UInt32(UF_IMMUTABLE))
 
-    #expect(HomeRestore.strangers(in: root) == [stranger])
+    #expect(HomeRestore.settle(root, from: nil, to: getuid()).strangers == [stranger])
     let me = try #require(HomeRestore.generatedUID(of: getuid()))
     let replaced = HomeRestore.replaceInACLs(root, stranger, with: me)
     #expect(replaced.changed == 2)
     #expect(replaced.failed.isEmpty)
-    #expect(HomeRestore.strangers(in: root).isEmpty)
+    #expect(HomeRestore.settle(root, from: nil, to: getuid()).strangers.isEmpty)
     var info = stat()
     lstat(locked, &info)
     #expect(info.st_flags & UInt32(UF_IMMUTABLE) != 0, "the lock is back on")
@@ -91,7 +91,7 @@ private let listed = [
         try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
     }
     let account = HomeRestore.Account(name: NSUserName(), uid: getuid(), home: root)
-    let notes = HomeRestore.adapt(root, to: account)
+    let notes = try HomeRestore.adapt(root, to: account)
     for folder in HomeRestore.cloudFolders {
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(folder).path), "\(folder) is left out")
     }
@@ -104,9 +104,9 @@ private let listed = [
     #expect(!HomeRestore.isLoggedIn("nobody-\(UUID().uuidString.prefix(8))"))
 }
 
-// MARK: - Root's work in a folder that is someone else's
+// MARK: - Working as root in a user's folder
 
-/// A folder of its own for one test, and gone after it.
+/// Temp folder for one test, removed afterwards.
 private func withScratch(_ body: (URL) throws -> Void) rethrows {
     let base = FileManager.default.temporaryDirectory.appendingPathComponent("home-restore-\(UUID().uuidString)")
     try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
@@ -146,25 +146,25 @@ private func addToACL(_ url: URL, _ entry: String) {
 @Test func homeRestoreReachesTheCloudFoldersThroughNoLink() throws {
     try withScratch { base in
         let account = HomeRestore.Account(name: NSUserName(), uid: getuid(), home: base.appendingPathComponent("home"))
-        // Someone else's folder, with the names the restore removes from a home folder.
+        // A foreign folder containing names the restore deletes from a home folder.
         let other = base.appendingPathComponent("other")
         let theirs = [try makeFile(other.appendingPathComponent("Mobile Documents/theirs.txt")),
                       try makeFile(other.appendingPathComponent("CloudDocs/theirs.txt")),
                       try makeFile(other.appendingPathComponent("theirs.txt"))]
 
-        // `Library` is a link there: a prepared backup can hold one, and so could the owner
-        // put one while root worked in a folder they could reach.
+        // `Library` is a symlink: a crafted backup can contain one, or the user could plant one
+        // while root works in a folder they can reach.
         let first = base.appendingPathComponent("first")
         try makeLink(first.appendingPathComponent("Library"), to: other)
-        _ = HomeRestore.adapt(first, to: account)
-        // A link further down.
+        _ = try HomeRestore.adapt(first, to: account)
+        // A symlink deeper down.
         let second = base.appendingPathComponent("second")
         try makeLink(second.appendingPathComponent("Library/Application Support"), to: other)
-        _ = HomeRestore.adapt(second, to: account)
-        // The cloud folder itself is one: it goes, and what it points to stays.
+        _ = try HomeRestore.adapt(second, to: account)
+        // The cloud folder itself is a symlink: it's removed, its target stays.
         let third = base.appendingPathComponent("third")
         try makeLink(third.appendingPathComponent("Library/CloudStorage"), to: other)
-        let notes = HomeRestore.adapt(third, to: account)
+        let notes = try HomeRestore.adapt(third, to: account)
 
         for item in theirs { #expect(exists(item), "\(item.path) is not the restore's to remove") }
         #expect(exists(first.appendingPathComponent("Library")))
@@ -184,7 +184,7 @@ private func addToACL(_ url: URL, _ entry: String) {
         let restored = base.appendingPathComponent("restored")
         let locked = try makeFile(restored.appendingPathComponent("locked.txt"))
         addToACL(try makeFile(restored.appendingPathComponent("denied.txt")), "everyone deny delete")
-        // Folders that keep their owner out, by the mode and by an ACL, and one that is locked.
+        // Folders closed to their owner by mode and by ACL, and a locked one.
         let closed = restored.appendingPathComponent("closed")
         try makeFile(closed.appendingPathComponent("deep/inside.txt"))
         let forbidden = restored.appendingPathComponent("forbidden")
@@ -192,14 +192,14 @@ private func addToACL(_ url: URL, _ entry: String) {
         addToACL(forbidden, "everyone deny list,search,delete_child,delete")
         let lockedFolder = restored.appendingPathComponent("locked")
         try makeFile(lockedFolder.appendingPathComponent("inside.txt"))
-        // Links out of the folder, one of them locked itself.
+        // Symlinks pointing outside, one of them locked.
         try makeLink(restored.appendingPathComponent("to-folder"), to: other)
         let lockedLink = restored.appendingPathComponent("to-file")
         try makeLink(lockedLink, to: theirs)
-        // A file with all of it: nobody may read it, its ACL forbids deleting it, and it is locked.
+        // Unreadable, ACL denies delete, and locked.
         let unreadable = try makeFile(restored.appendingPathComponent("unreadable.txt"))
         addToACL(unreadable, "everyone deny delete")
-        // Pipes have no descriptor to work on: a locked one, and one whose ACL forbids deleting it.
+        // FIFOs can't be opened as an fd: one locked, one with an ACL denying delete.
         let pipe = restored.appendingPathComponent("pipe"), deniedPipe = restored.appendingPathComponent("denied-pipe")
         #expect(mkfifo(pipe.path, 0o600) == 0)
         #expect(mkfifo(deniedPipe.path, 0o600) == 0)
@@ -242,13 +242,14 @@ private func addToACL(_ url: URL, _ entry: String) {
         let locked = try makeFile(root.appendingPathComponent("locked.txt"))
         lock(locked)
 
-        // Only root gives files away. To oneself everybody may, and it goes the same way.
-        let own = HomeRestore.reown(root, from: getuid(), to: getuid())
-        // The folder, its two files, Documents, deep and the file in it, two links, the pipe.
-        #expect(own.changed == 9)
-        #expect(own.failed.isEmpty)
+        // Only root can chown to another user; chown to self takes the same code path.
+        let own = HomeRestore.settle(root, from: getuid(), to: getuid())
+        // Root, file.txt, locked.txt, Documents, deep, deep/file.txt, two symlinks, the FIFO.
+        #expect(own.reowned == 9)
+        #expect(own.notReowned.isEmpty)
         #expect(isLocked(locked), "the lock is back on")
-        #expect(HomeRestore.reown(root, from: 4242, to: getuid()).changed == 0)
+        #expect(HomeRestore.settle(root, from: 4242, to: getuid()).reowned == 0)
+        #expect(HomeRestore.settle(root, from: nil, to: getuid()).reowned == 0)
 
         var seen: [String] = []
         Tree.walk(root) { seen.append($0.path) }
@@ -269,19 +270,19 @@ private func addToACL(_ url: URL, _ entry: String) {
         var info = stat()
         #expect(fstatat(parent, "name", &info, AT_SYMLINK_NOFOLLOW) == 0)
 
-        // The link itself, not the file it points to.
+        // The symlink itself, not its target.
         let fd = try #require(Tree.descriptor(of: "name", in: parent, matching: info))
         var opened = stat()
         fstat(fd, &opened)
         close(fd)
         #expect(opened.st_mode & S_IFMT == S_IFLNK)
 
-        // Another item has the name by the time it is opened: no descriptor.
+        // Name replaced between stat and open: no fd.
         #expect(unlink(base.appendingPathComponent("name").path) == 0)
         try makeFile(base.appendingPathComponent("name"))
         #expect(Tree.descriptor(of: "name", in: parent, matching: info) == nil)
 
-        // A folder is opened only as one, and a link to one is none.
+        // Only real directories open as folders; a symlink to one doesn't.
         try makeLink(base.appendingPathComponent("Library"), to: base)
         #expect(Tree.open(["Library"], below: parent) == nil)
         #expect(Tree.open(base.appendingPathComponent("Library").path) == nil)
@@ -304,7 +305,7 @@ private func addToACL(_ url: URL, _ entry: String) {
         var info = stat()
         #expect(lstat(places.staging.path, &info) == 0)
         #expect(info.st_mode & 0o7777 == 0o700)
-        // One that an earlier try left is taken as long as it is still closed.
+        // One left by an earlier attempt is reused if still mode 0700.
         try HomeRestore.makeStaging(places.staging)
         try HomeRestore.preflight(places, size: nil)
 
@@ -314,13 +315,13 @@ private func addToACL(_ url: URL, _ entry: String) {
         chmod(places.staging.path, 0o700)
         addToACL(places.staging, "everyone allow list,search")
         #expect(throws: Failure.self) { try HomeRestore.checkStaging(places.staging) }
-        // What is in a folder that is not closed is not the restore's, and it removes none of it.
+        // Once others can get in, its contents may not be ours: discard deletes nothing.
         HomeRestore.discard(places)
         #expect(exists(places.staging))
         #expect(tool("/bin/chmod", ["-N", places.staging.path]).status == 0)
         try HomeRestore.checkStaging(places.staging)
 
-        // A link where the folder should be.
+        // A symlink in place of the staging folder.
         #expect(rmdir(places.staging.path) == 0)
         let elsewhere = base.appendingPathComponent("elsewhere")
         try makeFolder(elsewhere)
@@ -371,10 +372,10 @@ private func addToACL(_ url: URL, _ entry: String) {
         lock(inside)
         addToACL(aside, "everyone deny delete")
 
-        // Before the swap nothing is set aside.
+        // Nothing is set aside before the swap.
         #expect(HomeRestore.emptyAside(of: state).isEmpty)
         #expect(exists(inside))
-        // Someone else's is not this user's to delete.
+        // Another user's folder isn't ours to delete.
         state.phase = .done
         state.uid = getuid() + 1
         #expect(HomeRestore.emptyAside(of: state).isEmpty)
@@ -383,7 +384,7 @@ private func addToACL(_ url: URL, _ entry: String) {
         state.uid = getuid()
         #expect(HomeRestore.emptyAside(of: state).isEmpty)
         #expect(!exists(aside.appendingPathComponent("Documents")))
-        // The folder itself lies in /Users, where only root removes it: the daemon, once it is empty.
+        // The folder itself is in /Users, where only root can delete it: the daemon does, once empty.
         #expect(exists(aside))
         #expect(rmdir(aside.path) == 0)
     }
@@ -405,40 +406,141 @@ private func addToACL(_ url: URL, _ entry: String) {
     #expect(state.places.staging.path == "/Users/.pbs-mackup-restore-me")
 }
 
-@Test func theRestoreRightIsTakenBackOnlyAsItWasWritten() {
-    // What the authorization database hands back: the rule, and entries of its own.
-    var stored: [String: Any] = RestoreService.rightDefinition
-    stored["created"] = 784_000_000.5
-    stored["modified"] = 784_000_000.5
-    stored["version"] = 0
-    stored["default-prompt"] = ["": "PBS Mackup wants to restore your home folder from a backup."]
-    #expect(RestoreService.isOwnDefinition(stored))
-    let stream = try? PropertyListSerialization.data(fromPropertyList: stored, format: .binary, options: 0)
+@Test func theRestoreRightCountsOnlyAsTheDaemonWroteIt() {
+    // As the authorization db returns it: our rule plus its own bookkeeping keys.
+    var written: [String: Any] = RestoreService.rightDefinition
+    written["created"] = 784_000_000.5
+    written["modified"] = 784_000_000.5
+    written["version"] = 0
+    written["tries"] = 10000
+    written["default-prompt"] = ["": "PBS Mackup wants to restore your home folder from a backup."]
+    #expect(RestoreService.isOwnDefinition(written))
+    let stream = try? PropertyListSerialization.data(fromPropertyList: written, format: .binary, options: 0)
     let decoded = stream.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
     #expect(decoded.map(RestoreService.isOwnDefinition) == true)
+    // A disabled flag grants nothing, and a localized copy of the same prompt is fine.
+    var same = written
+    same["entitled"] = false
+    same["default-prompt"] = ["": RestoreService.rightPrompt, "en": RestoreService.rightPrompt]
+    #expect(RestoreService.isOwnDefinition(same))
 
-    // An administrator's own rule.
-    stored["timeout"] = 0
-    #expect(!RestoreService.isOwnDefinition(stored))
+    // Anyone can add the right while it's missing and root can't tell who did, so each of these
+    // is overwritten: one that allows everyone,
+    #expect(!RestoreService.isOwnDefinition(["class": "allow", "created": 784_000_000.5, "version": 0]))
+    // ours plus a key that lets someone in without admin auth,
+    for (key, value) in [("entitled", true), ("entitled-group", true), ("mechanisms", ["builtin:authenticate"])] as [(String, Any)] {
+        var planted = written
+        planted[key] = value
+        #expect(!RestoreService.isOwnDefinition(planted), "with \(key)")
+    }
+    // or a different prompt or button text.
+    var worded = written
+    worded["default-prompt"] = ["": "Install the security update."]
+    #expect(!RestoreService.isOwnDefinition(worded))
+    worded["default-prompt"] = [:] as [String: String]
+    #expect(!RestoreService.isOwnDefinition(worded))
+    worded = written
+    worded["default-button"] = ["": "Update"]
+    #expect(!RestoreService.isOwnDefinition(worded))
+    // An admin's custom rule looks the same and is overwritten too.
+    var changed = written
+    changed["timeout"] = 0
+    #expect(!RestoreService.isOwnDefinition(changed))
+    changed = written
+    changed["group"] = "staff"
+    #expect(!RestoreService.isOwnDefinition(changed))
     #expect(!RestoreService.isOwnDefinition(["class": "rule", "rule": ["authenticate-admin"]]))
     #expect(!RestoreService.isOwnDefinition([:]))
+}
+
+// MARK: - Setuid bits and device files
+
+@Test func aRestoredHomeFolderKeepsNoSetIDBitsAndNoDevices() {
+    let none = mode_t(0)
+    for kind in [S_IFCHR, S_IFBLK] {
+        #expect(HomeRestore.admission(of: kind | 0o666) == .remove)
+        #expect(HomeRestore.admission(of: kind | none) == .remove)
+    }
+    // Any regular file, whatever its owner.
+    #expect(HomeRestore.admission(of: S_IFREG | 0o4755) == .clear(0o755))
+    #expect(HomeRestore.admission(of: S_IFREG | 0o2711) == .clear(0o711))
+    #expect(HomeRestore.admission(of: S_IFREG | 0o6750) == .clear(0o750))
+    #expect(HomeRestore.admission(of: S_IFREG | 0o7777) == .clear(0o1777))
+    #expect(HomeRestore.admission(of: S_IFREG | 0o755) == .keep)
+    #expect(HomeRestore.admission(of: S_IFREG | 0o1644) == .keep)
+    // Directories, symlinks, FIFOs and sockets are kept.
+    #expect(HomeRestore.admission(of: S_IFDIR | 0o2755) == .keep)
+    #expect(HomeRestore.admission(of: S_IFDIR | 0o4755) == .keep)
+    #expect(HomeRestore.admission(of: S_IFLNK | 0o6755) == .keep)
+    #expect(HomeRestore.admission(of: S_IFIFO | 0o6600) == .keep)
+    #expect(HomeRestore.admission(of: S_IFSOCK | 0o6600) == .keep)
+}
+
+@Test func homeRestoreTakesTheSetIDBitsOffEveryFile() throws {
+    try withScratch { base in
+        let root = base.appendingPathComponent("home")
+        // Without root we can only test our own files; root-owned files and device files in an
+        // archive are judged by the same mode.
+        let setuid = try makeFile(root.appendingPathComponent("bin/shell"))
+        let setgid = try makeFile(root.appendingPathComponent("Library/tool"))
+        let both = try makeFile(root.appendingPathComponent("both"))
+        let locked = try makeFile(root.appendingPathComponent("locked"))
+        let plain = try makeFile(root.appendingPathComponent("plain"))
+        let folder = root.appendingPathComponent("shared")
+        try makeFolder(folder)
+        let pipe = root.appendingPathComponent("pipe")
+        #expect(mkfifo(pipe.path, 0o600) == 0)
+        for (url, mode) in [(setuid, 0o4755), (setgid, 0o2755), (both, 0o6700), (locked, 0o4750), (plain, 0o755),
+                            (folder, 0o2755)] as [(URL, mode_t)] {
+            #expect(chmod(url.path, mode) == 0)
+            try #require(permissions(of: url) == mode, "\(url.lastPathComponent) has its mode")
+        }
+        lock(locked)
+
+        let account = HomeRestore.Account(name: NSUserName(), uid: getuid(), home: root)
+        let notes = try HomeRestore.adapt(root, to: account)
+
+        #expect(permissions(of: setuid) == 0o755)
+        #expect(permissions(of: setgid) == 0o755)
+        #expect(permissions(of: both) == 0o700)
+        #expect(permissions(of: locked) == 0o750)
+        #expect(isLocked(locked), "the lock is back on")
+        #expect(permissions(of: plain) == 0o755)
+        #expect(permissions(of: folder) == 0o2755, "a folder keeps its bits")
+        #expect(exists(pipe))
+        let note = try #require(notes.first { $0.contains("setuid") })
+        #expect(note.hasPrefix("4 files were"))
+        #expect(note.contains("bin/shell"))
+        #expect(!notes.contains { $0.contains("device") }, "there was none")
+        #expect(!notes.contains { $0.contains("owned by your account") }, "the folder was the user's already")
+
+        // A second pass has nothing to do.
+        let again = HomeRestore.settle(root, from: nil, to: getuid())
+        #expect(again.cleared.isEmpty)
+        #expect(again.unsafe.isEmpty)
+    }
+}
+
+private func permissions(of url: URL) -> mode_t {
+    var info = stat()
+    return lstat(url.path, &info) == 0 ? info.st_mode & 0o7777 : 0o177777
 }
 
 @Test func theDaemonHandsTheSecretsBackOnlyToTheOwnerOnceTheFolderIsInPlace() throws {
     let secrets = RestoreSecrets(token: "token", key: Data("key".utf8), passphrase: nil)
     var state = RestoreState(phase: .done, user: "me", uid: 501, home: "/Users/me", snapshot: "s", archive: "me.pxar")
     #expect(try RestoreService.handOver(secrets, of: state, to: 501) == secrets)
-    // Not to another user, nor to nobody,
+    // Not to another user or an unknown caller,
     for asking in [uid_t(502), nil] {
         #expect(throws: (any Error).self) { try RestoreService.handOver(secrets, of: state, to: asking) }
     }
-    // not before the swap or after a failure, and not when there is no restore.
+    // not before the swap, after a failure, or without a restore.
     for phase in [RestoreState.Phase.restoring, .waitingForLogout, .failed] {
         state.phase = phase
         #expect(throws: (any Error).self) { try RestoreService.handOver(secrets, of: state, to: 501) }
     }
     #expect(throws: (any Error).self) { try RestoreService.handOver(secrets, of: nil, to: 501) }
-    // After a restart the daemon has nothing, and says so.
+    // After a restart the daemon has no secrets and says so.
     state.phase = .done
     let none = #expect(throws: Failure.self) { try RestoreService.handOver(nil, of: state, to: 501) }
     #expect(none?.description.contains("restarted") == true)
@@ -451,17 +553,17 @@ private func addToACL(_ url: URL, _ entry: String) {
     let sealed = KeyStore.Status(present: true, fingerprint: "aa:bb:cc", created: nil)
     let foreign = KeyStore.Status(present: true, fingerprint: "dd:ee:ff", created: nil, foreign: true)
 
-    // The token always, and a key where there is none.
+    // Always the token; the key only if none is stored.
     let steps = try RestoreSecrets(token: "secret", key: plain, passphrase: nil).storing(over: missing)
     #expect(steps.map(\.arguments) == [["set-token"], ["set-key"]])
     #expect(steps.map(\.input) == [Data("secret".utf8), plain])
-    // A key the app did not put there is replaced, which the run tool has the owner confirm.
+    // A key the app didn't store is replaced (the run tool asks the user to confirm).
     #expect(try RestoreSecrets(token: "secret", key: plain, passphrase: nil).storing(over: foreign).map(\.arguments)
             == [["set-token"], ["set-key"]])
-    // The key the app put there stays.
+    // A key the app stored is kept.
     #expect(try RestoreSecrets(token: "secret", key: plain, passphrase: nil).storing(over: sealed).map(\.arguments) == [["set-token"]])
 
-    // A locked key goes with its passphrase, as `unlock-key` reads it.
+    // A passphrase-protected key is sent with its passphrase, in `unlock-key`'s format.
     #expect(KeyStore.isLocked(locked))
     let unlocking = try RestoreSecrets(token: "secret", key: locked, passphrase: "pass phrase").storing(over: missing)
     #expect(unlocking.map(\.arguments) == [["set-token"], ["unlock-key"]])

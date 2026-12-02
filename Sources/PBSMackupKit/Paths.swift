@@ -1,11 +1,10 @@
 import Foundation
 import Security
 
-/// Where the run tool and the app keep their files. In a development build `PBS_MACKUP_HOME`
-/// moves everything under one folder, which the tests use.
+/// File locations for the app and the run tool. In debug builds `PBS_MACKUP_HOME` moves
+/// everything under one folder (used by the tests).
 public enum Paths {
-    /// Nil in a release build: there nothing in the environment moves the configuration or
-    /// stands in for the Keychain.
+    /// Always nil in release builds, so env vars can't redirect the config or the Keychain.
     static var override: URL? {
         #if DEBUG
         return ProcessInfo.processInfo.environment["PBS_MACKUP_HOME"].map { URL(fileURLWithPath: $0) }
@@ -13,8 +12,8 @@ public enum Paths {
         return nil
         #endif
     }
-    /// The home folder as the user database has it. Foundation's answer follows the variable
-    /// `CFFIXED_USER_HOME`, and nothing in the environment is to move the configuration.
+    /// From the user database (getpwuid), not Foundation, which honours `CFFIXED_USER_HOME`.
+    /// Env vars must not be able to move the config.
     static let home: URL = {
         var user = passwd(), found: UnsafeMutablePointer<passwd>?
         var text = [CChar](repeating: 0, count: 4096)
@@ -30,55 +29,55 @@ public enum Paths {
     public static var cache: URL {
         override?.appendingPathComponent("cache") ?? home.appendingPathComponent("Library/Caches/pbs-mackup")
     }
+    /// In the support folder so users can edit it by hand; `Seal` detects changes.
     public static var config: URL { support.appendingPathComponent("config.json") }
-    public static var state: URL { support.appendingPathComponent("state.json") }
-    public static var logs: URL { support.appendingPathComponent("logs") }
+    /// Seal, state file, pause file and logs: shared between app and run tool, and no other
+    /// program may change them. The state file decides when a run is due and which folders are
+    /// carried over unread from the last backup; it and the logs contain file names. The group
+    /// container keeps other developers' programs out. Debug builds have none and fall back to
+    /// the support folder, which only guards against accidents.
+    public static var guardedSupport: URL { groupContainer ?? support }
+    public static var state: URL { guardedSupport.appendingPathComponent("state.json") }
+    public static var logs: URL { guardedSupport.appendingPathComponent("logs") }
     public static var lock: URL { cache.appendingPathComponent("run.lock") }
-    /// A folder for what no other program is to read: the mounted APFS snapshot, which holds a
-    /// copy of everything in the home folder, Mail and Messages included, the files a run
-    /// restores to check them, a new key on its way into the Keychain, and the lists of the
-    /// owner's file names that `index`, `sizes` and `changedFolders` are. The cache is open to
-    /// every program of the user. An app signed by a developer has its group container
-    /// instead, where macOS asks the owner before it lets another developer's program in. A
-    /// development build has no such folder and uses the cache.
+    /// For data no other program may read: the mounted APFS snapshot (the whole home folder,
+    /// Mail and Messages included), files restored for verification, a new key on its way into
+    /// the Keychain, and file name lists (`index`, `sizes`, `changedFolders`). The cache is
+    /// readable by every process of the user; the group container makes macOS ask the user
+    /// before another developer's program gets in. Debug builds have none and use the cache.
     public static var guarded: URL { groupContainer ?? cache }
-    /// Where a run mounts its APFS snapshot.
     public static var mount: URL { guarded.appendingPathComponent("mnt") }
-    /// The home folder the client is given in place of the owner's; see `Client.environment`.
+    /// The client's `HOME`; see `Client.environment`.
     public static var clientHome: URL { guarded.appendingPathComponent("client") }
-    /// What the app and the run tool last stored themselves, see `Seal`. In the group
-    /// container no other program can rewrite it; a development build keeps it with its
-    /// other files, where it only guards against accidents.
-    public static var seal: URL { (groupContainer ?? support).appendingPathComponent("seal.json") }
+    /// See `Seal`.
+    public static var seal: URL { guardedSupport.appendingPathComponent("seal.json") }
     private static let groupContainer: URL? = Identity.team.map { team in
         let group = "\(team).\(Identity.bundleID)"
-        // Apple says to ask macOS for the folder before using it. The answer is this one, but
-        // it is not taken from there: Foundation's idea of the home folder can be moved.
+        // Apple says to call containerURL before using the folder. Its result is ignored because
+        // Foundation's home folder can be redirected by env vars; the path is built from `home`.
         _ = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         return home.appendingPathComponent("Library/Group Containers/\(group)")
     }
-    /// The names in the snapshots that were searched, one file each: every name in the home
-    /// folder, so it is in `guarded`, as are the three other files below that hold names. The
-    /// app reads this one and the sizes itself, from the same folder.
+    /// One file per searched snapshot, listing every name in the home folder.
     public static var index: URL { guarded.appendingPathComponent("index") }
-    /// How big the backed-up folders are, one file each, from the last time they were measured.
+    /// Last measured size of each backed-up folder, one file each.
     public static var sizes: URL { guarded.appendingPathComponent("sizes") }
-    /// Where a run leaves a file to see how far the change log has come; see `ChangeLog`. In
-    /// the cache: the files are empty and their names say nothing.
-    public static var changeMarker: URL { cache.appendingPathComponent("changes") }
-    /// The settings manifest a run uploads as `settings.conf`, while the run lasts. It names
-    /// the apps that open at login.
+    /// Marker files a run writes to track the change log's progress; see `ChangeLog`. Every
+    /// change reported in this folder is treated as a marker, not a user change, so a symlink
+    /// here to the home folder would drop all changes. Hence `guarded`, and `ChangeLog` also
+    /// rejects a symlink.
+    public static var changeMarker: URL { guarded.appendingPathComponent("changes") }
+    /// Uploaded as `settings.conf`; exists only during a run. Lists the login items.
     public static var settingsManifest: URL { guarded.appendingPathComponent("settings.json") }
-    /// The folders that changed since the last backup, for the client, while a run lasts.
+    /// Folders changed since the last backup, for the client; exists only during a run.
     public static var changedFolders: URL { guarded.appendingPathComponent("changed-folders") }
-    /// Files opened from a backup to look at; emptied when the Backups window closes and when
-    /// the app quits or starts. In the cache, not in `guarded`: the program that opens such a
-    /// file is another developer's.
+    /// Files opened from a backup for preview, and Open Log's copy of a log. Emptied when the
+    /// Backups window closes and when the app starts or quits. In the cache, not `guarded`,
+    /// because they're opened by other developers' apps.
     public static var preview: URL { cache.appendingPathComponent("preview") }
 
-    /// Makes `index` or `sizes`. In the cache no backup took them; the guarded folder is part
-    /// of the home folder, so they carry the mark that Time Machine and the client leave an
-    /// item out by, or each backup would take the names of the one before it.
+    /// Creates `index` or `sizes`, excluded from backups. Unlike the cache, the guarded folder
+    /// is backed up, so otherwise each backup would include the previous one's name lists.
     static func createLeftOutOfBackups(_ folder: URL) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var folder = folder, values = URLResourceValues()
@@ -86,57 +85,53 @@ public enum Paths {
         try? folder.setResourceValues(values)
     }
 
-    /// Versions up to 0.5.0 kept the index, the sizes, the changed folders and the settings
-    /// manifest in the cache, where every program of the user could read the names in them.
-    /// Removes what is left of them there. Nothing where the guarded folder is the cache.
-    public static func removeNamesFromCache() { removeNames(from: cache, nowIn: guarded) }
-
-    static func removeNames(from cache: URL, nowIn guarded: URL) {
-        guard guarded.path != cache.path else { return }
-        for item in [index, sizes, settingsManifest, changedFolders] {
-            try? FileManager.default.removeItem(at: cache.appendingPathComponent(item.lastPathComponent))
-        }
+    static func isLogName(_ name: String) -> Bool {
+        name.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}(-[0-9]{1,2})?\.log/#) != nil
     }
 
-    /// What Open Log opens for the log a run's record names. Any program of the user can
-    /// rewrite the state file, and what it names there, an app or a script, would be started
-    /// by that click. So only a log is opened: a file right in the logs folder, named as a run
-    /// names its log, and not a link that leads elsewhere. For anything else it is the folder.
-    public static func logToOpen(_ named: String?) -> URL {
-        guard let named else { return logs }
+    /// Creates the logs folder with mode 0700. chmod doesn't follow a symlink here, and a run
+    /// won't write a log through one (`Runner.createLog`).
+    static func createLogs(_ folder: URL = logs) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        fchmodat(AT_FDCWD, folder.path, 0o700, AT_SYMLINK_NOFOLLOW)
+    }
+
+    /// The log a run's record names, if Open Log may show it: a regular file directly in the
+    /// logs folder, with a run log name, not a symlink elsewhere. Otherwise nil. A copy is what
+    /// gets opened; see `copyToLookAt`.
+    public static func logToOpen(_ named: String?) -> URL? {
+        guard let named else { return nil }
         let file = URL(fileURLWithPath: named).resolvingSymlinksInPath()
-        guard file.deletingLastPathComponent().path == logs.resolvingSymlinksInPath().path, file.pathExtension == "log",
-              (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return logs }
+        guard file.deletingLastPathComponent().path == logs.resolvingSymlinksInPath().path, isLogName(file.lastPathComponent),
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true else { return nil }
         return file
     }
 
-    /// Not the mount point: mounting the snapshot makes it, and where that is refused only the
-    /// mount fails.
+    /// Not the mount point: mounting creates it, so if that's refused only the mount fails.
     public static func createFolders() throws {
-        for folder in [support, cache, logs] {
+        for folder in [support, cache] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
+        try createLogs()
     }
 }
 
-/// The app's bundle identifier, from which the other names are made: the run tool signs as
-/// that plus `.tool`, which is also the Keychain service, the client as `.client`, and the
-/// launchd jobs are `.scheduled`, `.manual` and `.helper`. The run tool sits
-/// inside the app, so both read the identifier from the app's bundle and the build script is
-/// the one place that names it. Outside a bundle (a development build, the tests) it is the
-/// identifier the build script uses when none is given.
+/// Names derived from the app's bundle ID: the run tool is signed as `.tool` (also the Keychain
+/// service), the client as `.client`, and the launchd jobs are `.scheduled`, `.manual` and
+/// `.helper`. Both app and run tool read the ID from the app bundle, so the build script is the
+/// only place that sets it. Outside a bundle (debug builds, tests) the build script's default
+/// is used.
 public enum Identity {
-    /// The app that the program in `executable` belongs to: the bundle it is the program of,
-    /// or, for the run tool in a bundle of its own inside the app (see `Scripts/bundle.sh`),
-    /// the app around that bundle. Nil for a program that is in no bundle's `Contents/MacOS`.
-    /// `executable` is the file itself, not a link to it.
+    /// The outermost `.app` containing `executable` (the run tool has its own nested bundle;
+    /// see `Scripts/bundle.sh`). Nil if not in a `Contents/MacOS`. `executable` must already
+    /// have symlinks resolved.
     static func app(of executable: URL) -> URL? {
         let programs = executable.deletingLastPathComponent(), contents = programs.deletingLastPathComponent()
         var bundle = contents.deletingLastPathComponent()
         guard programs.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents", bundle.pathExtension == "app" else {
             return nil
         }
-        // A bundle in a folder of another app's `Contents` belongs to that app.
+        // A bundle inside another app's `Contents` belongs to that app.
         while true {
             let contents = bundle.deletingLastPathComponent().deletingLastPathComponent()
             let around = contents.deletingLastPathComponent()
@@ -145,32 +140,33 @@ public enum Identity {
         }
     }
 
-    /// The app this program is part of. The app's `Contents/MacOS/pbs-mackup-run` can be a
-    /// link to the run tool in its own bundle, so the link is followed first.
+    /// `Contents/MacOS/pbs-mackup-run` may be a symlink into the run tool's own bundle, so
+    /// resolve it first.
     public static let app: URL? = Bundle.main.executableURL.flatMap { app(of: $0.resolvingSymlinksInPath()) }
 
     public static let bundleID: String = app.flatMap { Bundle(url: $0)?.bundleIdentifier } ?? "me.0x23.pbs-mackup"
 
-    /// What the run tool is signed as.
     public static var toolIdentifier: String { bundleID + ".tool" }
-    /// The launchd job that makes the scheduled backups.
+    /// Whether the run tool has its own bundle with a versioned Info.plist. Only when built with
+    /// a provisioning profile for it (see `Scripts/bundle.sh`); otherwise it's a bare binary.
+    static var toolHasBundle: Bool {
+        app.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Helpers/PBSMackupRun.app/Contents/Info.plist").path) } ?? false
+    }
     public static var scheduledLabel: String { bundleID + ".scheduled" }
-    /// The launchd job for a backup the owner asked for. It is not a background job, so such a
-    /// backup gets the fast cores and unthrottled disk and network.
+    /// For manual backups. Not a background job, so it gets the performance cores and
+    /// unthrottled disk and network I/O.
     public static var manualLabel: String { bundleID + ".manual" }
-    /// The launchd job, and the name of its service, through which the app asks the run tool
-    /// for what needs the token or the key.
+    /// launchd job and XPC service the app uses for anything needing the token or key.
     public static var helperLabel: String { bundleID + ".helper" }
     public static var jobs: [String] { [scheduledLabel, manualLabel, helperLabel] }
-    /// The launchd daemon, and its service, that restores a whole home folder as root. Only
-    /// registered while the owner restores this Mac from a backup; see `RestoreService`.
+    /// Root launchd daemon (and service) for restoring a whole home folder. Registered only
+    /// during such a restore; see `RestoreService`.
     public static var restoreLabel: String { bundleID + ".restore" }
-    /// The right in the authorization database that a restore of a home folder asks for. Its
-    /// rule is that an administrator authenticates; an administrator can make it stricter.
+    /// Authorization right for a home folder restore. Requires admin authentication by
+    /// default; admins can tighten it.
     public static var restoreRight: String { bundleID + ".restore-home" }
 
-    /// The Team ID of the developer who signed the running program, from its code signature.
-    /// Nil for a program no developer signed, and in every development build, whatever runs it.
+    /// Team ID from our own code signature. Nil unless team-signed, and always in debug builds.
     public static let team: String? = {
         #if DEBUG
         return nil
@@ -181,15 +177,14 @@ public enum Identity {
     }()
 }
 
-/// Who signed a program, from its code signature. The run tool hands the token and the key only
-/// to a client that its own developer signed; see `Client.start`.
+/// Code signature checks. The run tool only hands the token and key to a client signed by the
+/// same team; see `Client.start`.
 enum Signature {
     enum Signer: Equatable {
-        /// A developer, by Team ID.
         case team(String)
-        /// No developer: a build that is only signed ad hoc.
+        /// Ad hoc signed.
         case nobody
-        /// Not to be found out: what runs is no longer what is on disk, or is Apple's own.
+        /// Can't tell: the running code no longer matches the file on disk, or it's Apple's.
         case unknown
     }
 
@@ -199,33 +194,53 @@ enum Signature {
         return requirement
     }
 
-    /// What a program meets that the developer with this Team ID signed, as text.
-    static func requirementText(team: String, identifier: String? = nil) -> String? {
-        // Both become part of the requirement's text: letters and digits, in an identifier
-        // also dots and dashes, or it is none.
+    /// Minimum peer version in connection requirements: the run tool (as helper or root)
+    /// requires it of the app, and the app of a bundled run tool. Without it, every release
+    /// ever signed with the same identifier stays trusted forever, including one with a bug
+    /// that lets foreign code run as the app. 0.2.0 is the first release where the run tool
+    /// only answers the app.
+    /// - Raise it to the release that fixes such a bug, never above the built version, or the
+    ///   app can't reach its own run tool.
+    /// - Compared numerically per component (kCFCompareNumerically), so 0.10.0 > 0.9.0.
+    static let lowestVersion = "0.2.0"
+
+    /// Minimum version to require of peer `identifier`, or nil. A bare run tool has no
+    /// Info.plist, and a requirement on a missing key never passes, so it gets none.
+    static func lowestVersion(of identifier: String) -> String? {
+        if identifier == Identity.bundleID { return lowestVersion }
+        if identifier == Identity.toolIdentifier, Identity.toolHasBundle { return lowestVersion }
+        return nil
+    }
+
+    /// Code requirement text for Team ID `team`, optionally pinning `identifier` and a minimum
+    /// CFBundleShortVersionString.
+    static func requirementText(team: String, identifier: String? = nil, fromVersion version: String? = nil) -> String? {
+        // All three are interpolated into the requirement, so allow only alphanumerics (plus
+        // `.-` in the identifier and `.` in the version).
         func plain(_ text: String, also: String = "") -> Bool {
             !text.isEmpty && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || also.contains($0)) }
         }
-        guard plain(team), identifier.map({ plain($0, also: ".-") }) ?? true else { return nil }
+        guard plain(team), identifier.map({ plain($0, also: ".-") }) ?? true, version.map({ plain($0, also: ".") }) ?? true else {
+            return nil
+        }
         return "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
             + (identifier.map { " and identifier \"\($0)\"" } ?? "")
+            + (version.map { " and info[CFBundleShortVersionString] >= \"\($0)\"" } ?? "")
     }
 
-    /// What a program meets that the developer with this Team ID signed, and signed as
-    /// `identifier` when one is given: the developer has signed more than one program, and
-    /// each is trusted with something else.
+    /// Pass `identifier` to tell apart the team's programs, which are trusted with
+    /// different things.
     static func requirement(team: String, identifier: String? = nil) -> SecRequirement? {
         requirementText(team: team, identifier: identifier).flatMap(requirement)
     }
 
-    /// Whether the program in `file` meets `requirement` and is as it was signed.
+    /// Checks the file on disk, including that it's unmodified.
     static func isSigned(_ file: URL, as requirement: SecRequirement) -> Bool {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(file as CFURL, [], &code) == errSecSuccess, let code else { return false }
         return SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess
     }
 
-    /// The program that runs as `pid`; nil when there is no such process.
     static func running(_ pid: pid_t) -> SecCode? {
         var code: SecCode?
         let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
@@ -233,13 +248,13 @@ enum Signature {
         return code
     }
 
-    /// Whether a running program meets `requirement`. A file can be exchanged between the look
-    /// at it and its start; this asks about what runs, which fails when it is not the file's.
+    /// Checks the running code, which closes the window where the file is swapped between
+    /// the check on disk and launch.
     static func isSigned(_ code: SecCode, as requirement: SecRequirement) -> Bool {
         SecCodeCheckValidity(code, [], requirement) == errSecSuccess
     }
 
-    /// The Team ID a signature on disk names; nil for one no developer made.
+    /// Nil for unsigned/ad hoc code.
     static func team(in code: SecStaticCode) -> String? {
         var information: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information) == errSecSuccess else { return nil }
@@ -247,7 +262,7 @@ enum Signature {
     }
 
     static func signer(of code: SecCode) -> Signer {
-        // The file on disk names the team; only what runs can vouch for it.
+        // Read the team from the file on disk, then confirm it against the running code.
         var onDisk: SecStaticCode?
         if SecCodeCopyStaticCode(code, [], &onDisk) == errSecSuccess, let onDisk, let team = team(in: onDisk),
            let requirement = requirement(team: team), isSigned(code, as: requirement) {
@@ -257,7 +272,6 @@ enum Signature {
         return .unknown
     }
 
-    /// Who signed the running program.
     static let own: Signer = {
         var code: SecCode?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return .unknown }

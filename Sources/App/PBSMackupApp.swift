@@ -26,8 +26,8 @@ struct PBSMackupApp: App {
             MenuBarLabel(symbol: model.symbol)
         }
         .menuBarExtraStyle(.window)
-        // The panel grows with its content and would not shrink again: after a backup it kept the
-        // height of the running state and showed the shorter menu in the middle of it.
+        // Without this the panel grows but never shrinks: after a backup it kept the taller
+        // running-state height with the shorter menu centered in it.
         .windowResizability(.contentSize)
 
         Window(TimelineView.title, id: "timeline") {
@@ -63,10 +63,9 @@ private struct MenuBarLabel: View {
         #endif
     }
 
-    /// After the login that follows a restore, or a restore that failed, the restore window
-    /// opens by itself: the owner finishes there, and the restore helper goes away. After the
-    /// swap the token and the key are stored again first, which the window then reports and the
-    /// login items need.
+    /// After the post-restore login (or a failed restore), opens the restore window so the user
+    /// can finish and the restore helper is removed. On success, re-stores the token and key
+    /// first: the window reports the result and the login items step needs them.
     private func openUnfinishedRestore() async {
         guard RestoreModel.daemon.status == .enabled, let state = try? await RestoreDaemon.status(),
               state.phase == .done || state.phase == .failed else { return }
@@ -76,10 +75,10 @@ private struct MenuBarLabel: View {
         if state.phase == .done { await offerLoginItems(of: state.snapshot) }
     }
 
-    /// Once after a home restore, the login items of the restored snapshot, when Mac Settings
-    /// (beta) is on in the restored configuration and the snapshot has any.
-    /// What was offered is kept by the snapshot's name: the preferences come back with the home
-    /// folder, so a yes-or-no would come back from an earlier restore.
+    /// Offers the restored snapshot's login items once, if Mac Settings (beta) is on in the
+    /// restored config and the snapshot has them.
+    /// Keyed by snapshot name, not a bool: UserDefaults are restored with the home folder, so a
+    /// flag would carry over from an earlier restore.
     private func offerLoginItems(of snapshot: String) async {
         let key = "loginItemsOffered"
         guard (try? Config.load())?.macSettingsOn == true, UserDefaults.standard.string(forKey: key) != snapshot,
@@ -90,26 +89,25 @@ private struct MenuBarLabel: View {
     }
 }
 
-/// Reads the state file when it changes and offers the few actions the menu has.
+/// Watches the state file and backs the menu's actions.
 final class StatusModel: ObservableObject {
     enum Status { case notSetUp, idle, running, waiting, paused, failing }
 
     @Published var state = State.load()
-    /// Whether the run the state file names is still going, as of the last `reload`.
+    /// Whether the state file's running process is still alive, as of the last `reload`.
     @Published var live = false
     @Published var paused = Pause.isOn
     @Published var configured = FileManager.default.fileExists(atPath: Paths.config.path)
-    /// How often a backup is made, in minutes: read again when the configuration was written.
+    /// Backup interval in minutes; re-read when the config file changes.
     @Published var interval = 60
     private var configWritten: Date?
     @Published var agent = ""
     @Published var fullDiskAccess = FullDiskAccess.granted
-    private var watcher: FolderWatcher?
+    private var watchers: [FolderWatcher] = []
     private var timer: Timer?
 
     init() {
-        // Files opened from a backup to look at that a previous run of the app left behind, e.g.
-        // after a crash; and on quitting, the ones of this run.
+        // Delete preview files left by a previous launch (e.g. after a crash), and ours on quit.
         Paths.emptyPreview()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
             Paths.emptyPreview()
@@ -119,12 +117,13 @@ final class StatusModel: ObservableObject {
         #else
         registerJobs()
         #endif
-        // The state file, the configuration and the pause file are all written into the support
-        // folder, so a change there says when to read them again. The timer is for what no such
-        // change announces: Full Disk Access switched on or off, three days gone by without a
-        // backup, a run tool that died and left its record in the state file, and a
-        // configuration that an editor rewrote in place.
-        watcher = FolderWatcher(Paths.support) { [weak self] in self?.reload() }
+        // Config lives in the support folder; state and pause files in the guarded folder (the
+        // same folder in debug builds). Watching both triggers reloads. The timer catches what
+        // causes no folder event: Full Disk Access toggled, three days without a backup, a run
+        // tool that died with its record still in the state file, a config edited in place.
+        for folder in Set([Paths.support.path, Paths.guardedSupport.path]) {
+            watchers.append(FolderWatcher(URL(fileURLWithPath: folder)) { [weak self] in self?.reload() })
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.reload() }
         timer?.tolerance = 10
         reload()
@@ -139,7 +138,7 @@ final class StatusModel: ObservableObject {
         if pause != paused { paused = pause }
         let hasConfig = FileManager.default.fileExists(atPath: Paths.config.path)
         if hasConfig != configured { configured = hasConfig }
-        // The interval is read when the configuration was written, not on every redraw of the menu.
+        // Re-read the interval only when the config's mtime changes.
         let file = Paths.config.resolvingSymlinksInPath().path
         let written = (try? FileManager.default.attributesOfItem(atPath: file))?[.modificationDate] as? Date
         if written != configWritten {
@@ -152,8 +151,8 @@ final class StatusModel: ObservableObject {
         notify()
     }
 
-    /// Posts a system notification when backups keep failing or none has succeeded for three
-    /// days. What was already said is kept in the app's preferences, so it is said once.
+    /// Notifies when backups keep failing or none succeeded in three days. Sent notices are
+    /// tracked in UserDefaults so each is shown once.
     private func notify() {
         let defaults = UserDefaults.standard
         var notices = defaults.data(forKey: "notices").flatMap { try? JSONDecoder().decode(Notices.self, from: $0) } ?? Notices()
@@ -189,20 +188,17 @@ final class StatusModel: ObservableObject {
         }
     }
 
-    /// When the next backup is due, by the rule the run tool goes by. launchd looks every five
-    /// minutes, so it starts within five minutes of that.
+    /// When the next backup is due, by the run tool's rule. launchd checks every 5 minutes, so it
+    /// starts within 5 minutes of this.
     var nextRun: Date { max(Date(), state.nextRun(intervalMinutes: interval)) }
 
     // MARK: Actions
 
-    /// The jobs that start the run tool live in the app bundle and are registered with launchd
-    /// from here: one for the scheduled backups, one for a backup the owner asks for, and the
-    /// helper the app talks to (`Identity.jobs`).
+    /// Registers the bundled launchd jobs (`Identity.jobs`): scheduled backups, manual backups,
+    /// and the XPC helper.
     func registerJobs() {
-        // launchd finds the run tool through the app that registered the jobs, and starts only
-        // the run tool it found then. After the app moved (from the build folder to
-        // /Applications, say) or was replaced by another version or another build of itself,
-        // the jobs are registered again from what is there now.
+        // launchd keeps running the run tool from where the app was at registration. Re-register
+        // when the app moved (e.g. build folder -> /Applications) or was replaced by another build.
         let plists = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
         let built = Bundle.main.executableURL.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
         var registered = Bundle.main.bundlePath + "\n" + "\(built?.timeIntervalSince1970 ?? 0)"
@@ -216,7 +212,7 @@ final class StatusModel: ObservableObject {
             let service = SMAppService.agent(plistName: "\(job).plist")
             if service.status == .enabled, changed { try? service.unregister() }
             if changed || service.status != .enabled {
-                // An error only counts when the job is not there afterwards.
+                // Ignore the error if the job ends up enabled anyway.
                 do { try service.register() } catch {
                     if service.status != .enabled { agent = "The backup job could not be registered: \(error.localizedDescription)" }
                 }
@@ -225,26 +221,29 @@ final class StatusModel: ObservableObject {
         }
     }
 
-    /// Starts the job for a backup by hand. It is none of launchd's background jobs, so the
-    /// backup runs as fast as the Mac allows.
+    /// Kickstarts the manual-backup job. It isn't a background job, so launchd doesn't throttle it.
     func backUpNow() {
         tool("/bin/launchctl", ["kickstart", "gui/\(getuid())/\(Identity.manualLabel)"])
     }
 
-    /// Only a run that is still going is signalled: the process id of one that ended without
-    /// clearing its record may be another program's by now.
+    /// Only signals a live run: a stale record's pid may have been reused by another process.
     func cancel() {
         if let running = state.running, running.isLive { kill(running.pid, SIGTERM) }
     }
 
-    /// The pause is a file of its own, see `Pause`; the state file is the run tool's to write.
+    /// Pause is its own file (see `Pause`); only the run tool writes the state file.
     func togglePause() {
         try? Pause.set(!Pause.isOn)
         reload()
     }
 
+    var log: URL? { Paths.logToOpen(state.last?.log) }
+
+    /// Opens a copy of the last log from the preview cache: the original is in a folder where
+    /// macOS would prompt before letting the viewer app read it (see `Paths.copyToLookAt`).
     func openLog() {
-        NSWorkspace.shared.open(Paths.logToOpen(state.last?.log))
+        guard let log, let copy = try? Paths.copyToLookAt(log) else { return }
+        NSWorkspace.shared.open(copy)
     }
 
     static func openFullDiskAccess() {
@@ -269,7 +268,7 @@ struct StatusMenu: View {
                         .lineLimit(line.oneLine ? 1 : nil).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
                 }
                 if model.status == .running {
-                    // A bar that fills when an earlier backup tells how much there is; moving stripes on a first one.
+                    // Determinate if a previous backup gives the expected size; indeterminate otherwise.
                     if let progress = model.state.running?.progress, let done = progress.bytesProcessed,
                        let expected = progress.expectedBytes, expected > 0 {
                         ProgressView(value: min(Double(done), Double(expected)), total: Double(expected)).padding(.top, 4)
@@ -309,13 +308,13 @@ struct StatusMenu: View {
                     openWindow(id: "restore")
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                MenuRow(title: "Open Log", symbol: "doc.text", opens: true) { model.openLog() }
+                MenuRow(title: "Open Log", symbol: "doc.text", opens: true) { model.openLog() }.disabled(model.log == nil)
                 MenuRow(title: "Quit", symbol: "power") { NSApp.terminate(nil) }
             }
             .padding(6)
         }
         .frame(width: 310)
-        // What the timer looks at once a minute is looked at when the menu opens, too.
+        // Also reload on open, not just on the 1-minute timer.
         .onAppear { model.reload() }
     }
 
@@ -330,8 +329,8 @@ struct StatusMenu: View {
         }
     }
 
-    /// The grey lines under the headline. They wrap, all but the name of the file being read:
-    /// that changes every second, and the panel would change its height with it.
+    /// Secondary lines under the headline. All wrap except the current file name, which changes
+    /// every second and would make the panel jump in height.
     private var details: [(text: String, oneLine: Bool)] {
         var lines: [String] = []
         var file: Int?
@@ -369,7 +368,6 @@ struct StatusMenu: View {
         return lines.enumerated().map { ($1, $0 == file) }
     }
 
-    /// The time of the next scheduled run, when there is one to announce.
     private var nextBackup: String? {
         guard model.status != .running && model.status != .notSetUp && !model.paused else { return nil }
         let next = model.nextRun
@@ -387,7 +385,7 @@ struct StatusMenu: View {
     }
 }
 
-/// The round grey badge at the start of every row and note.
+/// Round grey icon badge leading each row and note.
 private struct MenuBadge: View {
     let symbol: String
 
@@ -399,7 +397,7 @@ private struct MenuBadge: View {
     }
 }
 
-/// One action in the popover: badge, title, grey text at the right, and a chevron if it opens something.
+/// Popover action row: badge, title, trailing text, and a chevron if it opens a window.
 private struct MenuRow: View {
     let title: String
     let symbol: String
@@ -429,14 +427,14 @@ private struct MenuRow: View {
     }
 }
 
-/// A warning between the rows: not clickable, and the text wraps.
+/// Non-clickable warning between rows; text wraps.
 private struct MenuNote: View {
     let text: String
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             MenuBadge(symbol: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            // Puts the first line level with the middle of the badge.
+            // Aligns the first line with the badge's center.
             Text(text).font(.callout).fixedSize(horizontal: false, vertical: true).padding(.top, 5)
             Spacer(minLength: 0)
         }

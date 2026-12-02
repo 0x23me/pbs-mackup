@@ -2,12 +2,11 @@ import AppKit
 import PBSMackupKit
 import SwiftUI
 
-/// One line of the table: an entry of the open folder, or a search result from anywhere in
-/// the snapshot.
+/// Table row: an entry in the open folder, or a search hit from anywhere in the snapshot.
 struct Row: Identifiable, Equatable {
-    /// Nil for the folders at the top of a snapshot, which are the archives themselves.
+    /// Nil for the snapshot's top-level folders, which are the archives themselves.
     let archive: String?
-    /// The folders above the entry inside its archive.
+    /// Parent folders within the archive.
     let folder: [String]
     let entry: Client.Entry
 
@@ -16,9 +15,9 @@ struct Row: Identifiable, Equatable {
     var mtime: Int64 { entry.mtime }
     /// Relative to the archive root.
     var path: String { (folder + [entry.name]).joined(separator: "/") }
-    /// Folders have no size; they go before every file.
+    /// Folders have no size; they sort before files.
     var sizeForSorting: Int64 { entry.size ?? -1 }
-    /// Where a search result lies, e.g. "Downloads › Invoices".
+    /// Location of a search hit, e.g. "Downloads › Invoices".
     var place: String {
         ([archive.map { String($0.dropLast(".pxar".count)) }].compactMap { $0 } + folder).joined(separator: " › ")
     }
@@ -32,39 +31,37 @@ extension Row {
     }
 }
 
-/// Browses the snapshots through the run tool.
+/// Browses snapshots via the run tool.
 @MainActor
 final class TimelineModel: ObservableObject {
     @Published var snapshots: [Client.Snapshot] = []
     @Published var selected: Client.Snapshot.ID?
-    /// Nil at the top of a snapshot, where its folders (archives) are listed.
+    /// Nil at the snapshot's top level, which lists its archives.
     @Published var archive: String?
     @Published var path: [String] = []
     @Published var entries: [Client.Entry] = []
     @Published var selection = Set<Row.ID>()
-    /// What is typed into the search field, and what it found in the selected snapshot; nil
-    /// while not searching.
+    /// Search field text, and its hits in the selected snapshot (nil when not searching).
     @Published var query = ""
     @Published var hits: [Row]?
     @Published var busy = false
     @Published var message = ""
-    /// The versions of `versionsOf`, while its sheet is open.
+    /// Versions of `versionsOf`, while the sheet is open.
     @Published var versions: [Client.Version]?
     @Published var versionsOf = ""
-    /// Set by clicking a column header; kept while moving between folders and snapshots.
+    /// Persists across folders and snapshots.
     @Published var sortOrder = [KeyPathComparator(\Row.name, comparator: .localizedStandard)]
-    /// Search results come best match first until a column header is clicked.
+    /// Empty = best match first, until a column header is clicked.
     @Published var hitSortOrder: [KeyPathComparator<Row>] = []
     @Published var versionSortOrder = [KeyPathComparator(\Client.Version.backedUp, order: .reverse)]
 
     var searching: Bool { hits != nil }
-    /// What the table shows.
     var rows: [Row] {
         if let hits { return hitSortOrder.isEmpty ? hits : hits.sorted(using: hitSortOrder) }
         return entries.map { Row(archive: archive, folder: path, entry: $0) }.sorted(using: sortOrder)
     }
     var selectedRows: [Row] { rows.filter { selection.contains($0.id) } }
-    /// The folders at the top of a snapshot are whole archives, which are not restored in one piece.
+    /// Top-level folders are whole archives, which can't be restored in one piece.
     func canRestore(_ ids: Set<Row.ID>) -> Bool {
         let chosen = rows.filter { ids.contains($0.id) }
         return !chosen.isEmpty && chosen.allSatisfy { $0.archive != nil }
@@ -78,7 +75,7 @@ final class TimelineModel: ObservableObject {
         return place.isEmpty ? "Folders in this backup" : place
     }
 
-    /// Several things can be under way at once, e.g. two listings after two quick clicks.
+    /// Counter, since tasks can overlap (e.g. two listings after two quick clicks).
     private var working = 0
     private func work(_ body: () async throws -> Void) async {
         working += 1
@@ -99,7 +96,7 @@ final class TimelineModel: ObservableObject {
             message = snapshots.isEmpty ? "No backups yet." : ""
             if snapshot == nil { selected = snapshots.first?.id }
         }
-        // A changed selection loads its entries by itself, see the view.
+        // If the selection changed, the view's onChange loads entries.
         if selected == before { await loadEntries() }
         #if DEBUG
         if let place = ProcessInfo.processInfo.environment["PBS_MACKUP_RENDER_OPEN"], archive == nil {
@@ -113,8 +110,8 @@ final class TimelineModel: ObservableObject {
 
     private var refreshed = Date.distantPast
 
-    /// Picks up backups made while the window was open, when it comes to the front again.
-    /// Quiet: no spinner, and no message when the server cannot be reached.
+    /// Picks up new backups when the window becomes key again. Silent: no spinner, no error
+    /// if the server is unreachable.
     func refreshSnapshots() async {
         guard Date().timeIntervalSince(refreshed) > 30 else { return }
         refreshed = Date()
@@ -123,12 +120,11 @@ final class TimelineModel: ObservableObject {
         if snapshot == nil { selected = snapshots.first?.id }
     }
 
-    /// Counts the listings asked for, so that a slow answer to an earlier question cannot
-    /// replace the answer to a later one.
+    /// Request counter, so a slow earlier listing can't overwrite a later one.
     private var listing = 0
 
-    /// Lists the current folder in the selected snapshot. A folder that does not exist in that
-    /// snapshot falls back to its nearest existing parent.
+    /// Lists the current folder in the selected snapshot, falling back to the nearest existing
+    /// parent if it doesn't exist there.
     func loadEntries() async {
         listing += 1
         let asked = listing
@@ -158,8 +154,8 @@ final class TimelineModel: ObservableObject {
         }
     }
 
-    /// A folder is entered; a file is fetched from the backup into the cache and opened, to look
-    /// at. The copy is removed when the window closes, see `TimelineView.takeDown`.
+    /// Enters a folder, or restores a file to the preview cache and opens it. The copy is
+    /// deleted when the window closes (see `TimelineView.takeDown`).
     func open(_ row: Row) async {
         guard row.entry.isDirectory else {
             guard let snapshot, let archive = row.archive else { return }
@@ -179,7 +175,7 @@ final class TimelineModel: ObservableObject {
         await loadEntries()
     }
 
-    /// Goes to the folder a search result lies in and selects it there.
+    /// Opens a search hit's folder and selects the hit.
     func reveal(_ row: Row) async {
         guard let inside = row.archive else { return }
         archive = inside
@@ -191,8 +187,8 @@ final class TimelineModel: ObservableObject {
 
     // MARK: - Searching
 
-    /// The names in the snapshot that was searched last. A home folder has a few million of
-    /// them, which is some hundred megabytes here, so only that one is kept.
+    /// Name index of the last searched snapshot only: a home folder has millions of names,
+    /// i.e. hundreds of MB in memory.
     private var indexes: [Client.Snapshot.ID: SnapshotIndex] = [:]
     private var search: Task<Void, Never>?
 
@@ -202,8 +198,7 @@ final class TimelineModel: ObservableObject {
         if hits != nil { hits = nil; selection = []; message = "" }
     }
 
-    /// Searches the selected snapshot for what is in the search field, a moment after the last
-    /// keystroke. The whole snapshot is searched, not only the open folder.
+    /// Searches the whole selected snapshot (not just the open folder), debounced 150 ms.
     func runSearch() {
         search?.cancel()
         let words = query.trimmingCharacters(in: .whitespaces)
@@ -243,23 +238,22 @@ final class TimelineModel: ObservableObject {
 
     private struct Restored: Decodable { let restored: String? }
 
-    /// Nil when the item was skipped.
+    /// Returns nil if the item was skipped.
     private func restore(_ item: String, from snapshot: String, archive: String, into folder: URL,
                          conflict: Client.Conflict = .keepBoth) async throws -> URL? {
         let answer = try await RunTool.decode(Restored.self, ["restore", snapshot, archive, item, folder.path, conflict.rawValue])
         return answer.restored.map { URL(fileURLWithPath: $0) }
     }
 
-    /// The folder an item came from on this Mac, if its top folder is still being backed up.
-    /// A run names an archive after the folder a source really is, which for a link is the
-    /// folder it points to.
-    private func originalFolder(of row: Row) -> URL? {
-        guard let archive = row.archive, let source = (try? Config.load())?.sources
+    /// The item's original folder on this Mac, if its source is still in `sources`. Archives are
+    /// named after the source's real path (symlinks resolved), so match on that.
+    private func originalFolder(of row: Row, in sources: [String]) -> URL? {
+        guard let archive = row.archive, let source = sources
             .map(Config.realPath).first(where: { Config.archiveName(for: $0) == archive }) else { return nil }
         return row.folder.reduce(URL(fileURLWithPath: source)) { $0.appendingPathComponent($1) }
     }
 
-    /// Asks what to do about an item that is already there. Nothing has been touched at this point.
+    /// Asks how to handle an existing item. Called before anything is written.
     private func askAboutExisting(_ name: String, in folder: URL, more: Bool) -> (Client.Conflict, forAll: Bool) {
         let alert = NSAlert()
         alert.messageText = "“\(name)” already exists in \(folder.lastPathComponent)."
@@ -278,14 +272,13 @@ final class TimelineModel: ObservableObject {
         return (answer, alert.suppressionButton?.state == .on)
     }
 
-    /// To the enclosing folder; out of the search results, back to the folder that was open.
+    /// Goes to the parent folder, or leaves search results.
     func up() async {
         if searching { endSearch(); return }
         if path.isEmpty { archive = nil } else { path.removeLast() }
         await loadEntries()
     }
 
-    /// Asks where restored items should go.
     private func chooseFolder(for what: String, from date: Date) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -296,7 +289,7 @@ final class TimelineModel: ObservableObject {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    /// Lists the states of one file across all snapshots, one row per change.
+    /// Lists a file's versions across all snapshots, one row per change.
     func showVersions(of row: Row) async {
         guard let archive = row.archive, !row.entry.isDirectory else { return }
         versionsOf = row.path
@@ -319,26 +312,33 @@ final class TimelineModel: ObservableObject {
         }
     }
 
-    /// Restores the selected items: to where each came from, or into a folder the owner picks.
-    /// An item that is already there is never touched without an answer to the question.
+    /// Restores the selection to its original location or a picked folder. Existing items are
+    /// never overwritten without asking.
+    /// Original folders are resolved once, up front, from the sealed config only: the run tool
+    /// writes there with Full Disk Access, so a config.json from another process (even briefly)
+    /// must not pick the destination.
     func restoreSelection(toOriginal: Bool = false) async {
         let chosen = selectedRows
         guard let snapshot, !chosen.isEmpty, canRestore(selection) else { return }
-        var picked: URL?
+        let folders: [URL]
         if toOriginal {
-            guard chosen.allSatisfy({ originalFolder(of: $0) != nil }) else {
+            guard let config = Config.sealed() else { message = Seal.configChanged; return }
+            let found = chosen.compactMap { originalFolder(of: $0, in: config.sources) }
+            guard found.count == chosen.count else {
                 message = "The folder this came from is no longer among the folders being backed up. Use Restore… to choose where it goes."
                 return
             }
+            folders = found
         } else {
-            picked = chooseFolder(for: chosen.count == 1 ? chosen[0].name : "\(chosen.count) items", from: snapshot.time)
-            guard picked != nil else { return }
+            guard let picked = chooseFolder(for: chosen.count == 1 ? chosen[0].name : "\(chosen.count) items", from: snapshot.time)
+            else { return }
+            folders = Array(repeating: picked, count: chosen.count)
         }
         await work {
             var restored: [URL] = [], skipped = 0
             var forAll: Client.Conflict?
-            for (index, row) in chosen.enumerated() {
-                guard let archive = row.archive, let folder = picked ?? originalFolder(of: row) else { continue }
+            for (index, (row, folder)) in zip(chosen, folders).enumerated() {
+                guard let archive = row.archive else { continue }
                 var conflict = Client.Conflict.keepBoth
                 if (try? folder.appendingPathComponent(row.name).checkResourceIsReachable()) == true {
                     if let decided = forAll { conflict = decided } else {
@@ -365,15 +365,15 @@ final class TimelineModel: ObservableObject {
 
 struct TimelineView: View {
     @Environment(\.openWindow) private var openWindow
-    /// Beta features: whether the Mac Settings layer is on, read when the window opens.
+    /// Beta: Mac Settings layer on; read when the window opens.
     @SwiftUI.State private var macSettings = false
-    /// The window's title, which is also how the view knows its own window among the app's.
+    /// Also used to identify this window in notifications.
     static let title = "Backups"
     @StateObject private var model = TimelineModel()
 
     private static func isOwn(_ note: Notification) -> Bool { (note.object as? NSWindow)?.title == title }
 
-    /// The files opened to look at live as long as this window (and the app, see StatusModel).
+    /// Preview files live only as long as this window (and the app, see StatusModel).
     private static func takeDown() {
         DispatchQueue.global().async { Paths.emptyPreview() }
     }
@@ -421,7 +421,7 @@ struct TimelineView: View {
                         HStack(spacing: 8) {
                             Label(row.name, systemImage: row.entry.isDirectory ? "folder" : row.entry.type == "symlink" ? "arrow.up.right.square" : "doc")
                                 .lineLimit(1).layoutPriority(1)
-                            // A search result can be anywhere in the backup.
+                            // Hits can be anywhere, so show their location.
                             if model.searching {
                                 Text(row.place).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                             }
@@ -442,7 +442,7 @@ struct TimelineView: View {
                     }
                 }
                 .contextMenu(forSelectionType: Row.ID.self) { ids in
-                    // The menu is about the rows that were clicked, which a right-click does not select.
+                    // Act on the clicked rows: right-click doesn't change the selection.
                     Button("Restore to Original Location") {
                         model.selection = ids
                         Task { await model.restoreSelection(toOriginal: true) }
@@ -510,7 +510,7 @@ struct TimelineView: View {
         }
         .onChange(of: model.selected) {
             Task { await model.loadEntries() }
-            model.runSearch()      // the same words, in the other backup
+            model.runSearch()      // rerun the query in the new snapshot
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             if TimelineView.isOwn(note) { Task { await model.refreshSnapshots() } }
@@ -518,7 +518,7 @@ struct TimelineView: View {
     }
 }
 
-/// Command-F puts the cursor into the search field.
+/// Cmd-F focuses the search field.
 private struct FindShortcut: ViewModifier {
     @FocusState private var focused: Bool
 
@@ -529,5 +529,5 @@ private struct FindShortcut: ViewModifier {
     }
 }
 
-/// Sorting by size needs a value where there is none; those rows go first.
+/// Sizeless versions sort first.
 extension Client.Version { var sizeForSorting: Int64 { size ?? -1 } }

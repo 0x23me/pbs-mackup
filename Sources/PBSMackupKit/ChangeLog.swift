@@ -1,20 +1,18 @@
 import CoreServices
 import Foundation
 
-/// macOS keeps a log of what changed on a volume (FSEvents), and it can be asked what changed
-/// since a position in that log. A run remembers the position before it takes its snapshot;
-/// the next run asks for the changes since then and reads only those folders.
+/// Incremental backups via FSEvents. A run saves the event position before taking its
+/// snapshot; the next run asks for changes since then and reads only those folders.
 ///
-/// The log is only trusted where it says it is complete: any sign of a gap makes the answer
-/// `unusable`, and the run reads everything.
+/// Any sign of a gap in the log returns `unusable`, and the run reads everything.
 public enum ChangeLog {
     public struct Position: Codable, Equatable, Sendable {
         public var event: UInt64
-        /// Identifies the log. macOS gives a volume a new one when it had to start its log over.
+        /// FSEvents UUID of the volume; changes when macOS resets the volume's log.
         public var log: String
     }
 
-    /// Where the log of the volume that holds `path` is now.
+    /// Current position of the log for the volume containing `path`.
     public static func position(of path: String) -> Position? {
         var info = stat()
         guard stat(path, &info) == 0, let uuid = FSEventsCopyUUIDForDevice(info.st_dev),
@@ -23,14 +21,14 @@ public enum ChangeLog {
     }
 
     public struct Changes: Equatable, Sendable {
-        /// Folders in which entries changed: they are read again, their subfolders are not.
+        /// Folders whose direct entries changed; re-read non-recursively.
         public var folders: Set<String> = []
-        /// Folders that are read again with everything below them: new, renamed and replaced
-        /// folders, and those macOS itself asks to rescan.
+        /// Folders re-read recursively: created, renamed or replaced folders, and those FSEvents
+        /// flags with MustScanSubDirs.
         public var subtrees: Set<String> = []
 
-        /// As the client takes it with `--changed-dirs`: records of `d` or `r` and a path, each
-        /// ended by a zero byte. `prefix` goes before every path (the snapshot's mount point).
+        /// Format for the client's `--changed-dirs`: `d` or `r` plus a path, NUL-terminated.
+        /// `prefix` (the snapshot's mount point) is prepended to every path.
         public func records(prefix: String = "") -> Data {
             var data = Data()
             for (kind, paths) in [("r", subtrees), ("d", folders.subtracting(subtrees))] {
@@ -44,20 +42,17 @@ public enum ChangeLog {
 
     public enum Answer: Equatable, Sendable {
         case changes(Changes)
-        /// Why the log cannot say what changed.
         case unusable(String)
     }
 
-    /// What changed at or below `roots` since `since`. `marker` is a folder on the same volume
-    /// that nothing else writes to: a file is made there and the answer is complete once the
-    /// log reports it, because the log reports in the order things happened.
+    /// What changed at or below `roots` since `since`. `marker` is a private folder on the same
+    /// volume: we create a file there, and since events arrive in order, the answer is complete
+    /// once that file's event shows up.
     ///
-    /// The log has no word of a file that a program writes to and keeps open: macOS logs a
-    /// change to a file's contents when the program that wrote it closes it, or ends, and not
-    /// before; writes through a mapping of the file are not logged either. So the folders of
-    /// the files open for writing now (`writing`) are read as well. A run asks after it took
-    /// its snapshot: a file written before the snapshot is then either still open, or closed
-    /// and in the log before the marker.
+    /// FSEvents only logs a content change when the writer closes the file or exits, and never
+    /// logs writes through mmap. So the folders of files currently open for writing (`writing`)
+    /// are added too. Called after the snapshot, so any file written before it is either still
+    /// open or already logged before the marker.
     public static func changes(below roots: [String], since: Position, marker: URL, timeout: TimeInterval = 120,
                                writing: () -> Set<String> = filesOpenForWriting) -> Answer {
         guard let first = roots.first, let now = position(of: first) else { return .unusable("this volume keeps no change log") }
@@ -66,6 +61,7 @@ public enum ChangeLog {
         do { try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true) } catch {
             return .unusable("no marker folder: \(error.localizedDescription)")
         }
+        if let problem = markerProblem(marker, roots: roots) { return .unusable(problem) }
         guard let markerPath = realPath(marker.path) else { return .unusable("no marker folder") }
 
         let collector = Collector(roots: roots, marker: markerPath)
@@ -89,9 +85,8 @@ public enum ChangeLog {
         }
         defer {
             FSEventStreamStop(stream); FSEventStreamInvalidate(stream)
-            // The stream only borrows the collector, and Swift may let go of it after its last
-            // use below. It is held until the stream has stopped and a report that was on its
-            // way has been taken.
+            // The stream holds the collector unretained and Swift may free it after its last
+            // use. Keep it alive until the stream has stopped and in-flight callbacks are done.
             queue.sync {}
             withExtendedLifetime(collector) {}
             FSEventStreamRelease(stream)
@@ -108,8 +103,8 @@ public enum ChangeLog {
         guard wait(until: { collector.historyDone || collector.failure != nil }) else { return .unusable("the change log did not answer in time") }
         let open = writing()
         queue.sync { for path in open { collector.takeOpen(path) } }
-        // What happened a moment ago may not be reported yet. A change of our own, made now,
-        // marks the end: everything before it has been reported once it is.
+        // Recent events may still be pending. Create a marker file; once its event arrives,
+        // everything before it has been delivered.
         let file = marker.appendingPathComponent(UUID().uuidString)
         queue.sync { collector.waitingFor = markerPath + "/" + file.lastPathComponent }
         guard FileManager.default.createFile(atPath: file.path, contents: nil) else { return .unusable("no marker file") }
@@ -117,6 +112,23 @@ public enum ChangeLog {
         FSEventStreamFlushAsync(stream)
         guard wait(until: { collector.markerSeen || collector.failure != nil }) else { return .unusable("the change log did not answer in time") }
         return queue.sync { collector.failure.map { .unusable($0) } ?? .changes(collector.changes) }
+    }
+
+    /// Why `marker` can't be used, or nil. All events at or below it are dropped, so it must not
+    /// be a symlink (could point into a backed-up folder), a backed-up folder, or an ancestor of
+    /// one.
+    static func markerProblem(_ marker: URL, roots: [String]) -> String? {
+        var info = stat()
+        guard lstat(marker.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            return "the marker folder \(marker.path) is a link or no folder"
+        }
+        guard let path = realPath(marker.path) else { return "no marker folder" }
+        for root in roots {
+            for name in Set([root, realPath(root) ?? root]) where path == "/" || name == path || name.hasPrefix(path + "/") {
+                return "the marker folder \(path) holds the backed-up folder \(root)"
+            }
+        }
+        return nil
     }
 
     private final class Collector {
@@ -148,7 +160,7 @@ public enum ChangeLog {
             if flags & (kFSEventStreamEventFlagMount | kFSEventStreamEventFlagUnmount) != 0 { return }
             let inside = roots.contains { path == $0 || path.hasPrefix($0 + "/") }
             if flags & kFSEventStreamEventFlagMustScanSubDirs != 0 {
-                // For a backed-up folder itself or something above it, that is everything.
+                // At or above a root this means rescan everything.
                 guard inside else { failure = "the change log has a gap"; return }
                 if roots.contains(path) { failure = "the change log has a gap"; return }
                 changes.subtrees.insert(path)
@@ -161,19 +173,19 @@ public enum ChangeLog {
                                    | kFSEventStreamEventFlagItemIsHardlink | kFSEventStreamEventFlagItemIsLastHardlink) != 0
             changes.folders.insert(parent)
             if isFolder {
-                // A folder that appeared under this name, by being made, moved here or put in
-                // place of another, may hold anything: nothing below it was reported.
+                // A created, moved-in or replacing folder may contain anything; no events were
+                // reported for its contents.
                 let appeared = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemRemoved
                 if flags & appeared != 0 { changes.subtrees.insert(path) }
             } else if !isOther {
-                // No word on what it is: taken as a folder whose entries changed.
+                // Unknown type: treat it as a folder whose entries changed.
                 changes.folders.insert(path)
             }
         }
 
-        /// A file open for writing: its folder is read.
+        /// Marks the folder of a file open for writing as changed.
         func takeOpen(_ reported: String) {
-            // The Data volume's own name for a path in the home folder.
+            // Map firmlinked paths on the Data volume back to their usual form.
             let data = "/System/Volumes/Data"
             let path = reported.hasPrefix(data + "/") ? String(reported.dropFirst(data.count)) : reported
             guard !roots.contains(path), roots.contains(where: { path.hasPrefix($0 + "/") }) else { return }
@@ -181,9 +193,9 @@ public enum ChangeLog {
         }
     }
 
-    /// The files that the user's programs have open for writing now, or mapped so that they
-    /// can write to them, as the paths macOS gives for them. The programs of other users and
-    /// of the system cannot be asked: what they write is in the log once they close it.
+    /// Paths of files that the user's processes have open for writing or mapped writable.
+    /// Processes of other users and the system can't be inspected; their writes show up in the
+    /// log once they close the file.
     public static func filesOpenForWriting() -> Set<String> {
         var found = Set<String>()
         let count = proc_listallpids(nil, 0)
@@ -191,7 +203,7 @@ public enum ChangeLog {
         var pids = [pid_t](repeating: 0, count: Int(count) + 64)
         let listed = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride))
         for pid in pids.prefix(Int(max(listed, 0))) where pid > 0 {
-            // Descriptors opened for writing.
+            // fds open for writing.
             let size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard size > 0 else { continue }
             var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.stride + 16)
@@ -205,9 +217,8 @@ public enum ChangeLog {
                 let path = cString(info.pvip.vip_path)
                 if !path.isEmpty { found.insert(path) }
             }
-            // Files mapped into memory where writing is allowed, which stay so after their
-            // descriptor is closed. Private mappings are counted too: telling them apart is not
-            // worth the risk, and reading a folder too many costs little.
+            // Writable mappings, which outlive their fd. Private (copy-on-write) mappings are
+            // included: telling them apart isn't worth the risk, and an extra folder read is cheap.
             var address: UInt64 = 0
             while true {
                 var region = proc_regionwithpathinfo()

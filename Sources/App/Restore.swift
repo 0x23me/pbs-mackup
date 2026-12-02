@@ -3,14 +3,14 @@ import PBSMackupKit
 import ServiceManagement
 import SwiftUI
 
-/// Restoring this Mac from a backup: the home folder of whoever is logged in comes back whole,
-/// from a snapshot they pick, and takes the place of the one they have once they log out. Root
-/// does it, as the restore daemon (`RestoreService`), which this window registers for the time
-/// of the restore and takes away after. An administrator allows it with their password or
-/// Touch ID. The token, the key and its passphrase go to the daemon in its messages and are
-/// kept nowhere else; after the swap the app takes them back from the daemon and has the run
-/// tool store them (`storeSecretsAgain`). The home folder from before, which is set aside, is
-/// deleted here at Finish, as its owner: root deletes nothing in a folder that its owner can reach.
+/// Full home-folder restore for the logged-in user, from a snapshot they pick; it replaces the
+/// current home at logout.
+/// - Runs as root in the restore daemon (`RestoreService`), registered only for the duration.
+///   An admin authorizes it with password or Touch ID.
+/// - Token, key and passphrase are sent to the daemon over XPC and stored nowhere else. After
+///   the swap the app fetches them back and has the run tool store them (`storeSecretsAgain`).
+/// - The set-aside old home is emptied by the app as the user at Finish: root never deletes
+///   inside a folder the user can write to.
 @MainActor
 final class RestoreModel: ObservableObject {
     static let title = "Restore from a Backup"
@@ -30,20 +30,22 @@ final class RestoreModel: ObservableObject {
     @Published var busy = false
     @Published var message = ""
     @Published var confirming = false
-    /// A certificate the client does not accept by itself, waiting for the owner's yes.
+    /// Untrusted server certificate awaiting the user's confirmation.
     @Published var unconfirmed: ServerCertificate.Info?
-    /// What Finish could not delete of the home folder set aside, waiting for the owner to
-    /// say whether to finish all the same.
+    /// What Finish couldn't delete from the old home; awaiting "finish anyway".
     @Published var leftBehind: Leftovers?
     private var confirmedFingerprint: String?
     private var key: Data?
     private var authorization: RestoreAuthorization?
-    /// While Finish runs. The daemon takes its right out of the authorization database then,
-    /// and a question after that would have it put the right back.
+    /// Set during Finish. The daemon removes its authorization right then; any status call
+    /// would make it add the right back.
     private var finishing = false
 
+    /// Prefills the server and confirmed fingerprint from the app's sealed config only. A
+    /// config.json written by another process could point at its own server and receive the
+    /// token typed here, with no prompt if its certificate matches the file or a public CA.
     init() {
-        if let config = try? Config.load() {
+        if let config = Config.sealed() {
             repository = config.repository
             namespace = config.namespace
             confirmedFingerprint = config.fingerprint
@@ -55,10 +57,10 @@ final class RestoreModel: ObservableObject {
         !busy && choices != nil && !chosen.isEmpty && key != nil && (!keyLocked || !passphrase.isEmpty)
             && helper == .enabled && fullDiskAccess
     }
-    /// Whether a restore is under way or waits for its last step; the form is not shown then.
+    /// A restore is running or awaiting its last step; the form is hidden.
     var underWay: Bool { state != nil }
 
-    /// What the daemon and macOS say now; on opening and on coming back from System Settings.
+    /// Re-reads daemon and permission status; on open and on return from System Settings.
     func refresh() async {
         helper = RestoreModel.daemon.status
         fullDiskAccess = FullDiskAccess.granted
@@ -67,7 +69,7 @@ final class RestoreModel: ObservableObject {
         state = try? await RestoreDaemon.status()
     }
 
-    /// Asks the restore daemon's state once a second while the restore runs or waits.
+    /// Polls the daemon every second while restoring or waiting for logout.
     func watch() async {
         while !Task.isCancelled {
             if !finishing, let phase = state?.phase, phase == .restoring || phase == .waitingForLogout {
@@ -77,8 +79,8 @@ final class RestoreModel: ObservableObject {
         }
     }
 
-    /// Registers the restore daemon. macOS asks the owner to allow it under Login Items first,
-    /// so that page is opened; `refresh` sees the answer when the owner comes back.
+    /// Registers the restore daemon and opens Login Items for approval; `refresh` picks up the
+    /// result when the user returns.
     func allowHelper() {
         do { try RestoreModel.daemon.register() } catch {
             if RestoreModel.daemon.status != .requiresApproval { message = "The restore helper could not be registered: \(error.localizedDescription)" }
@@ -103,8 +105,8 @@ final class RestoreModel: ObservableObject {
                        passphrase: keyLocked ? passphrase : nil)
     }
 
-    /// Checks the certificate, has an administrator allow the restore, and asks the server for the
-    /// snapshots that hold this user's home folder.
+    /// Checks the certificate, gets admin authorization, and lists snapshots containing this
+    /// user's home folder.
     func findBackups() async {
         message = ""
         guard let server = Config(repository: repository, namespace: "", backupID: "", sources: []).server else {
@@ -117,7 +119,7 @@ final class RestoreModel: ObservableObject {
                 throw Failure(description: "The server \(server.host) is not reachable.")
             }
             if !certificate.trusted && certificate.fingerprint != confirmedFingerprint {
-                unconfirmed = certificate      // the alert asks, and the owner searches again
+                unconfirmed = certificate      // shows the alert; confirming searches again
                 return
             }
             if certificate.trusted { confirmedFingerprint = nil }
@@ -150,8 +152,7 @@ final class RestoreModel: ObservableObject {
         }
     }
 
-    /// Asks macOS to log the owner out, as the Log Out item of the Apple menu does: open
-    /// documents are offered for saving first. The restore daemon does the rest.
+    /// Logs out like Apple menu > Log Out (apps get to save documents). The daemon does the rest.
     func logOut() {
         let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
         let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAELogOut),
@@ -162,11 +163,10 @@ final class RestoreModel: ObservableObject {
         }
     }
 
-    /// Ends the restore: deletes the folder set aside after a swap, has the daemon remove what
-    /// was restored after a failure, and takes the restore daemon away again. What is in the
-    /// folder set aside is deleted here, by the app as its owner, and the daemon only removes
-    /// the emptied folder from /Users. What the owner cannot delete is shown to them and not
-    /// handed to root; `leaving` finishes all the same and leaves it where it is.
+    /// Ends the restore and unregisters the daemon. After a swap, the app empties the old home as
+    /// the user and the daemon only removes the empty folder from /Users; after a failure, the
+    /// daemon removes the partial restore. Anything the user can't delete is reported, never
+    /// handed to root; `leaving` finishes anyway and leaves it in place.
     func finish(leaving: Bool = false) async {
         message = ""
         leftBehind = nil
@@ -189,14 +189,12 @@ final class RestoreModel: ObservableObject {
         }
     }
 
-    /// What became of the token and the key after the swap, for the window to say; nil before
-    /// `storeSecretsAgain` has run. A failure says what to do instead.
+    /// Result of `storeSecretsAgain`, shown in the window; nil until it has run.
     static var secretsStored: Result<Void, Failure>?
 
-    /// After the login that follows the swap: has the run tool store again the token and the
-    /// key the restore was started with. They were in the Keychain of the home folder that was
-    /// set aside, so the restored one has neither; the daemon kept them in its memory. Done
-    /// before anything else asks the run tool for the backups.
+    /// Runs at the first login after the swap. The token and key were in the old home's
+    /// Keychain, so the restored home has neither; the daemon kept them in memory. Has the run
+    /// tool store them again before anything else needs them.
     static func storeSecretsAgain() async {
         do {
             let secrets = try await RestoreDaemon.secrets()
@@ -208,7 +206,7 @@ final class RestoreModel: ObservableObject {
         }
     }
 
-    /// What the owner is told when Finish could not delete everything.
+    /// Message for when Finish couldn't delete everything.
     static func explanation(of left: Leftovers, in aside: String) -> String {
         let named = left.paths.prefix(3).map { $0.hasPrefix(aside + "/") ? String($0.dropFirst(aside.count + 1)) : $0 }
         let items = left.count == 1 ? "1 item is" : "\(left.count.formatted()) items are"
@@ -217,17 +215,16 @@ final class RestoreModel: ObservableObject {
             + "or finish and remove the folder yourself: an administrator can with sudo rm -rf in Terminal."
     }
 
-    /// Sends a message with the administrator's yes. It holds for five minutes
-    /// (`RestoreService.rightDefinition`); when the daemon finds a kept one expired, the
-    /// administrator is asked once more.
+    /// Sends a request with admin authorization. It's valid for 5 minutes
+    /// (`RestoreService.rightDefinition`); if the daemon rejects a cached one, ask again.
     private func authorized<T>(_ send: (Data) async throws -> T) async throws -> T {
         if let kept = authorization {
             do { return try await send(kept.externalForm) } catch where "\(error)" == RestoreService.refused {
                 authorization = nil
             }
         }
-        // The daemon puts the right into the authorization database when it starts, with the
-        // rule and the words macOS asks with. A question starts it.
+        // The daemon adds its right (rule and prompt text) to the authorization database on
+        // launch, so ping it first to make sure it's running.
         _ = try? await RestoreDaemon.status()
         let made = try await Task.detached { try RestoreAuthorization() }.value
         authorization = made
@@ -241,7 +238,7 @@ final class RestoreModel: ObservableObject {
     }
 }
 
-/// Messages to the restore daemon. macOS checks that it is this developer's run tool.
+/// XPC client for the restore daemon; the connection is restricted to our signed run tool.
 enum RestoreDaemon {
     static func status() async throws -> RestoreState? {
         let data: Data? = try await ask { daemon, done in daemon.status { done(.success($0)) } }
@@ -280,7 +277,7 @@ enum RestoreDaemon {
         return try JSONDecoder().decode(RestoreSecrets.self, from: data)
     }
 
-    /// Resumes whoever waits, once: an answer and the end of the connection can both arrive.
+    /// Resumes the continuation at most once: both a reply and the connection error can arrive.
     private final class Once<T>: @unchecked Sendable {
         private var waiting: CheckedContinuation<T, Error>?
         private let lock = NSLock()
@@ -321,7 +318,7 @@ enum RestoreDaemon {
 
 struct RestoreView: View {
     @StateObject private var model = RestoreModel()
-    /// A state to show instead of asking the restore helper; for `--render restore` only.
+    /// Canned state for `--render restore`; skips the restore helper.
     var preview: RestoreState? = nil
 
     var body: some View {
@@ -346,7 +343,7 @@ struct RestoreView: View {
         .task { if preview == nil && !Render.active { await model.refresh() } }
         .task { if preview == nil && !Render.active { await model.watch() } }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await model.refresh() }      // coming back from System Settings
+            Task { await model.refresh() }      // back from System Settings
         }
     }
 
@@ -435,7 +432,7 @@ struct RestoreView: View {
         .background(.bar)
     }
 
-    /// What is still missing, in the order the window asks for it.
+    /// Next missing step, in form order.
     private var hint: String {
         if !model.fullDiskAccess { return "Turn on Full Disk Access." }
         if model.helper != .enabled { return "Allow the restore helper." }
@@ -527,7 +524,7 @@ struct RestoreView: View {
         }
     }
 
-    /// What the daemon noted, and once the folder is in place, that the token and the key are stored again.
+    /// Daemon notes, plus a line confirming the token and key were re-stored once done.
     private func notes(_ state: RestoreState) -> [String] {
         guard state.phase == .done, case .success = RestoreModel.secretsStored else { return state.notes }
         return state.notes + ["Your API token and encryption key are stored on this Mac again."]

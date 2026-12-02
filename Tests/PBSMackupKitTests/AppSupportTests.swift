@@ -2,10 +2,9 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// What the app leans on outside its windows: being told when its support folder changes, and
-// clearing away the files it opened from a backup.
+// FolderWatcher on the support folder, and clearing files opened for preview from a backup.
 
-/// What a watcher's callback found in the folder each time it was called.
+/// Folder contents seen by each watcher callback.
 private final class Sightings: @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [String] = []
@@ -13,7 +12,7 @@ private final class Sightings: @unchecked Sendable {
     func add(_ sighting: String) { lock.withLock { seen.append(sighting) } }
     var count: Int { lock.withLock { seen.count } }
 
-    /// Waits until the callback has been called again after the first `count` times and found `expected`.
+    /// Waits until a callback after the first `count` sees `expected`.
     func arrives(_ expected: String, after count: Int) async throws -> Bool {
         for _ in 0..<100 {
             if lock.withLock({ seen.dropFirst(count).contains(expected) }) { return true }
@@ -26,13 +25,12 @@ private final class Sightings: @unchecked Sendable {
 @Test func aWatchedFolderTellsWhenAFileInItIsMadeReplacedOrRemoved() async throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-watch-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: home) }
-    // Two folders down from one that is there: the watcher starts before its folder exists, as
-    // the app does before anything was set up.
+    // Watch a folder two levels below an existing one: the app starts watching before setup
+    // creates it.
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     let folder = home.appendingPathComponent("Application Support/pbs-mackup")
     let state = folder.appendingPathComponent("state.json"), paused = folder.appendingPathComponent("paused")
 
-    /// The visible names in the folder and what the state file says, or that there is no folder.
     func look() -> String {
         guard let names = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
         else { return "no folder" }
@@ -41,9 +39,8 @@ private final class Sightings: @unchecked Sendable {
     }
     let sightings = Sightings()
     let watcher = FolderWatcher(folder, queue: DispatchQueue(label: "watcher")) { sightings.add(look()) }
-    defer { withExtendedLifetime(watcher) {} }            // it watches for as long as it is kept
+    defer { withExtendedLifetime(watcher) {} }            // watches only while retained
 
-    /// Does `change` and says whether the watcher called back afterwards and saw `expected`.
     func after(_ change: () throws -> Void, sees expected: String) async throws -> Bool {
         let before = sightings.count
         try change()
@@ -51,18 +48,18 @@ private final class Sightings: @unchecked Sendable {
     }
 
     #expect(try await after({ try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }, sees: ": "))
-    // Made and removed like the pause file, written and replaced like the state file.
+    // Created/removed like the pause file, atomically replaced like the state file.
     #expect(try await after({ try Data().write(to: paused) }, sees: "paused: "))
     #expect(try await after({ try Data("one".utf8).write(to: state, options: .atomic) }, sees: "paused,state.json: one"))
     #expect(try await after({ try Data("two".utf8).write(to: state, options: .atomic) }, sees: "paused,state.json: two"))
     #expect(try await after({ try FileManager.default.removeItem(at: paused) }, sees: "state.json: two"))
 
-    // The folder goes away and comes back: the watcher is told both, and watches the new one.
+    // Folder deleted and re-created: both reported, and the new folder is watched.
     #expect(try await after({ try FileManager.default.removeItem(at: folder) }, sees: "no folder"))
     #expect(try await after({ try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }, sees: ": "))
     #expect(try await after({ try Data("three".utf8).write(to: state, options: .atomic) }, sees: "state.json: three"))
 
-    // Nothing changes, nothing is said.
+    // No changes, no callbacks.
     let quiet = sightings.count
     try await Task.sleep(for: .milliseconds(500))
     #expect(sightings.count == quiet)
@@ -73,11 +70,11 @@ extension PrivateHomeTests {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-preview-\(UUID().uuidString)")
     setenv("PBS_MACKUP_HOME", home.path, 1)
     defer { unsetenv("PBS_MACKUP_HOME"); try? FileManager.default.removeItem(at: home) }
-    Paths.emptyPreview()                                  // nothing there yet: nothing to do
+    Paths.emptyPreview()                                  // no-op when nothing exists
     #expect(!FileManager.default.fileExists(atPath: Paths.cache.path))
 
-    // As restored for a look: a folder of its own with the file in it. Here both carry an ACL
-    // that forbids deleting them, and the file is locked as well, which a restored item can be.
+    // Laid out like a preview restore: a folder per item. Both have a deny-delete ACL and the
+    // file is also locked (uchg), as restored items can be.
     let opened = Paths.preview.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: true)
     let file = opened.appendingPathComponent("letter.txt")
@@ -91,6 +88,6 @@ extension PrivateHomeTests {
 
     Paths.emptyPreview()
     #expect(!FileManager.default.fileExists(atPath: Paths.preview.path))
-    #expect(FileManager.default.fileExists(atPath: Paths.cache.path))          // only the preview folder goes
+    #expect(FileManager.default.fileExists(atPath: Paths.cache.path))          // only the preview folder is removed
 }
 }

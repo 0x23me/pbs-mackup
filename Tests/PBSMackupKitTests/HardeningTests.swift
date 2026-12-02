@@ -2,14 +2,13 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// What keeps another program of the owner out: a run goes only by a configuration and a key
-// that the app or the run tool stored, and what a restore leaves behind goes away whatever its
-// permissions. A script stands in for the client and the server.
+// Defences against other processes of the same user: a run only uses a config and key that the
+// app or run tool stored, and restore leftovers are removed whatever their permissions.
+// A shell script fakes the client and server.
 
-/// Answers `snapshot list` with the file `snapshots`. Lists a folder of the snapshot from
-/// 14:00 and fails for every other one with what the file `list-error` says. Restores a file
-/// by making one of that name, locked as Finder locks a file. Lists a whole archive as the
-/// file `names` has it.
+/// Fake client. `snapshot list` prints the file `snapshots`; `catalog list` succeeds only for the
+/// 14:00 snapshot and otherwise fails with the text in `list-error`; `--recursive` prints `names`.
+/// `catalog extract` creates the file with the uchg flag set (as Finder's lock does).
 private let script = #"""
     #!/bin/sh
     home="$PBS_MACKUP_HOME"
@@ -34,7 +33,7 @@ private let script = #"""
 
 private let snapshot = "host/test-mac/2026-11-12T14:00:05Z"
 
-/// A private home with the stand-in client, a stored configuration, a token and a key.
+/// Temp home with the fake client, a saved config, a token and a key.
 private struct Home {
     let folder: URL
     let config: Config
@@ -63,8 +62,8 @@ private struct Home {
         try Data(text.utf8).write(to: folder.appendingPathComponent(name))
     }
 
-    /// Starts the pbs-mackup-run of the debug build in this home. `who` says who asks and what
-    /// the owner answers, see `asTheApp`; a file stands in for standard input.
+    /// Runs the debug build's pbs-mackup-run in this home. `who` sets the caller and the confirm
+    /// answer (see `asTheApp`); `input` is fed on stdin via a file.
     func runTool(_ arguments: [String], _ who: [String: String] = [:], input: Data? = nil) throws -> (status: Int32, output: String, errors: String) {
         let process = Process(), output = Pipe(), errors = Pipe()
         process.executableURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -90,12 +89,18 @@ private func failure(_ work: () throws -> Void) -> String? {
     do { try work(); return nil } catch { return "\(error)" }
 }
 
-/// Who asks the run tool, said the way a debug build takes it in the place of the helper's
-/// connection: the app as macOS has checked it, and whoever connects to the helper of a build no
-/// developer signed. Without either, the tool was started as from a terminal.
+/// Caller identity as a debug build reads it instead of the helper connection: the app verified by
+/// macOS, or an unverified caller of an unsigned build's helper. Neither means a terminal launch.
 private let asTheApp = ["PBS_MACKUP_APP": "1"], unchecked = ["PBS_MACKUP_APP": "unchecked"]
-/// The owner says no wherever the tool would ask with Touch ID; the error then names the question.
+/// Answers no to every Touch ID prompt; the error then contains the prompt text.
 private let saysNo = ["PBS_MACKUP_CONFIRM": "refuse"]
+
+/// Prompt text for a caller that isn't the verified app. It starts with the caller's process name
+/// (here, this test process).
+private func question(_ reason: String, _ who: [String: String]) -> String {
+    let asker = who["PBS_MACKUP_APP"] == "unchecked" ? "a program that may not be the PBS Mackup app" : "a program other than the PBS Mackup app"
+    return "Not confirmed: act for \(asker), one that calls itself “\(Asker.name(of: getpid()) ?? "")”, and \(reason)"
+}
 
 @Test func onlyABuildADeveloperSignedKnowsWhoConnectsToItsHelper() {
     #expect(HelperConnection.checksCaller(signedBy: .team("33C888LZ98")))
@@ -103,35 +108,102 @@ private let saysNo = ["PBS_MACKUP_CONFIRM": "refuse"]
     #expect(!HelperConnection.checksCaller(signedBy: .unknown))
 }
 
-@Test func whatAnEarlierVersionKeptInTheCacheIsRemovedOnce() throws {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-cache-\(UUID().uuidString)")
-    let cache = folder.appendingPathComponent("cache"), guarded = folder.appendingPathComponent("group")
-    defer { try? FileManager.default.removeItem(at: folder) }
-    func fill() throws {
-        for name in ["index", "sizes", "preview", "changes"] {
-            try FileManager.default.createDirectory(at: cache.appendingPathComponent(name), withIntermediateDirectories: true)
-            try Data("Library/Mail".utf8).write(to: cache.appendingPathComponent(name).appendingPathComponent("names.json"))
-        }
-        for name in ["changed-folders", "settings.json", "run.lock"] { try Data().write(to: cache.appendingPathComponent(name)) }
+@Test func onlyASnapshotsDateGoesToTmutil() {
+    #expect(LocalSnapshot.isDate("2026-11-12-140005"))
+    for text in ["/", "", "-", "2026-11-12", "2026-11-12-14000", "2026-11-12-1400050", "2026-11-12-140005 ", " 2026-11-12-140005",
+                 "2026-11-12-140005\n", "--all", "2026-11-12-14000a", "٢٠٢٦-١١-١٢-١٤٠٠٠٥", "com.apple.TimeMachine.2026-11-12-140005.local"] {
+        #expect(!LocalSnapshot.isDate(text), "\(text)")
     }
-    try fill()
-    // A build without a group container still keeps them there.
-    Paths.removeNames(from: cache, nowIn: cache)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).count == 7)
-    // With one, the files that hold names go; the lock, the change log's marker and what is open to look at stay.
-    Paths.removeNames(from: cache, nowIn: guarded)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).sorted() == ["changes", "preview", "run.lock"])
-    Paths.removeNames(from: cache, nowIn: guarded)                          // nothing left to remove
+    LocalSnapshot.delete("/")                       // refused before tmutil runs
+    #expect(throws: LocalSnapshot.Failure.self) { try LocalSnapshot.mount("/", at: URL(fileURLWithPath: "/nonexistent")) }
+}
+
+@Test func theChangeLogsMarkerIsAFolderOfItsOwn() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-marker-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let home = folder.appendingPathComponent("home"), data = home.appendingPathComponent("Documents")
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    let roots = [try #require(realPath(home.path))]
+    let marker = folder.appendingPathComponent("group/changes")
+    try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
+    #expect(ChangeLog.markerProblem(marker, roots: roots) == nil)
+    // Inside a backed-up folder is fine: only the marker's own files are excluded.
+    #expect(ChangeLog.markerProblem(data, roots: roots) == nil)
+
+    // Refused: any symlink, a backup root or any ancestor of one, a missing folder.
+    let link = folder.appendingPathComponent("cache/changes")
+    try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: data)
+    #expect(ChangeLog.markerProblem(link, roots: roots) != nil)
+    #expect(ChangeLog.markerProblem(home, roots: roots) != nil)
+    #expect(ChangeLog.markerProblem(folder, roots: roots) != nil)
+    #expect(ChangeLog.markerProblem(URL(fileURLWithPath: "/"), roots: roots) != nil)
+    #expect(ChangeLog.markerProblem(folder.appendingPathComponent("nothing"), roots: roots) != nil)
+
+    // Then the change log reports unusable and the run does a full read.
+    let since = try #require(ChangeLog.position(of: roots[0]))
+    guard case .unusable = ChangeLog.changes(below: roots, since: since, marker: link, timeout: 10, writing: { [] }) else {
+        Issue.record("a link was taken as the marker folder")
+        return
+    }
+}
+
+@Test func aRunMakesItsLogNewAndForTheOwnerAlone() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-log-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let logs = folder.appendingPathComponent("logs")
+    let start = try #require(ISO8601DateFormatter().date(from: "2026-11-12T14:00:05Z"))
+    let (log, handle) = try #require(Runner.createLog(in: logs, startedAt: start))
+    handle.write(Data("checked Mail/inbox\n".utf8))
+    try handle.close()
+    #expect(log.deletingLastPathComponent().path == logs.path && Paths.isLogName(log.lastPathComponent))
+    #expect(try FileManager.default.attributesOfItem(atPath: log.path)[.posixPermissions] as? Int == 0o600)
+    #expect(try FileManager.default.attributesOfItem(atPath: logs.path)[.posixPermissions] as? Int == 0o700)
+
+    // An existing file or symlink with the name is never written to; the log gets a suffix.
+    let elsewhere = folder.appendingPathComponent("readable.txt")
+    try Data("theirs".utf8).write(to: elsewhere)
+    let (second, other) = try #require(Runner.createLog(in: logs, startedAt: start))
+    try other.close()
+    #expect(second.lastPathComponent == log.deletingPathExtension().lastPathComponent + "-2.log")
+    try FileManager.default.createSymbolicLink(at: logs.appendingPathComponent(log.deletingPathExtension().lastPathComponent + "-3.log"),
+                                               withDestinationURL: elsewhere)
+    let (third, last) = try #require(Runner.createLog(in: logs, startedAt: start))
+    last.write(Data("checked Mail/inbox\n".utf8))
+    try last.close()
+    #expect(third.lastPathComponent == log.deletingPathExtension().lastPathComponent + "-4.log")
+    #expect(try String(contentsOf: elsewhere, encoding: .utf8) == "theirs")
+    #expect(try String(contentsOf: log, encoding: .utf8) == "checked Mail/inbox\n")
+
+    // A symlinked logs folder: no log.
+    let linked = folder.appendingPathComponent("linked")
+    try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: folder)
+    #expect(Runner.createLog(in: linked, startedAt: start) == nil)
 }
 
 @Test func aRequirementNamesOneProgramOfTheDeveloper() {
     let client = Signature.requirementText(team: "33C888LZ98", identifier: "me.0x23.pbs-mackup.client")
     #expect(client == #"anchor apple generic and certificate leaf[subject.OU] = "33C888LZ98" and identifier "me.0x23.pbs-mackup.client""#)
     #expect(Signature.requirement(team: "33C888LZ98", identifier: "me.0x23.pbs-mackup.client") != nil)
-    // What is not a name does not become part of a requirement.
+    // Values that could inject requirement syntax are rejected.
     #expect(Signature.requirementText(team: "33C888LZ98", identifier: #"x" or anchor apple or identifier "y"#) == nil)
     #expect(Signature.requirementText(team: "33C888LZ98", identifier: "") == nil)
     #expect(Signature.requirementText(team: #"X" or anchor apple generic or ""#, identifier: "me.0x23.pbs-mackup.client") == nil)
+    #expect(Signature.requirementText(team: "33C888LZ98", identifier: "me.0x23.pbs-mackup", fromVersion: #"0" or anchor apple or "1"#) == nil)
+}
+
+@Test func aConnectionTakesNoReleaseOfTheAppOlderThanTheFloor() throws {
+    let app = Signature.requirementText(team: "33C888LZ98", identifier: "me.0x23.pbs-mackup", fromVersion: Signature.lowestVersion(of: Identity.bundleID))
+    #expect(app == #"anchor apple generic and certificate leaf[subject.OU] = "33C888LZ98" and identifier "me.0x23.pbs-mackup" and info[CFBundleShortVersionString] >= "\#(Signature.lowestVersion)""#)
+    #expect(try Signature.requirement(#require(app)) != nil)
+    // The run tool has no bundle, so no version floor applies to it.
+    #expect(!Identity.toolHasBundle)
+    #expect(Signature.lowestVersion(of: Identity.toolIdentifier) == nil)
+    #expect(Signature.lowestVersion(of: Identity.bundleID + ".client") == nil)
+    // The floor must not exceed the built version, or the app couldn't talk to its own run tool.
+    let built = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("VERSION"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+    #expect(Signature.lowestVersion.compare(built, options: .numeric) != .orderedDescending, "\(built)")
 }
 
 @Test func theSameSettingsHaveTheSameDigestHoweverTheyAreWritten() throws {
@@ -155,7 +227,7 @@ extension PrivateHomeTests {
     defer { home.remove() }
     #expect(try home.runTool(["snapshots"]).output == "[]\n")
 
-    // Another program rewrites config.json: other folders, another server.
+    // Another process rewrites config.json with other sources and another server.
     var changed = home.config
     changed.repository = "test@pbs!mac@127.0.0.1:2:elsewhere"
     changed.sources = ["/Users/me/Library/Messages"]
@@ -164,13 +236,13 @@ extension PrivateHomeTests {
     let refused = try home.runTool(["snapshots"])
     #expect(refused.status == 1)
     #expect(refused.errors == Seal.configChanged + "\n")
-    // A run says so in its record, where the menu finds it, and asks no server.
+    // A run records the failure for the menu and never contacts the server.
     #expect(try home.runTool(["--manual"]).status == Runner.Exit.notConfigured.rawValue)
     let record = try #require(State.load().last)
     #expect(record.outcome == .failed && record.step == .setup && record.reason == Seal.configChanged)
     #expect(!FileManager.default.fileExists(atPath: home.folder.appendingPathComponent("client-calls").path))
 
-    // The owner looked at it and says it is right: at a terminal with `seal`, in the app with Done.
+    // The user approves it: `seal` in a terminal, Done in the app.
     #expect(try home.runTool(["seal"]).status == 0)
     #expect(try home.runTool(["snapshots"]).output == "[]\n")
     try home.config.save()
@@ -182,14 +254,14 @@ extension PrivateHomeTests {
     defer { home.remove() }
     _ = try Client(config: home.config)
 
-    // Any program can delete a Keychain item and put one of its own in its place.
+    // Any process can delete a keychain item and add its own in its place.
     try Data("SOMEONE ELSE'S".utf8).write(to: home.folder.appendingPathComponent("secrets/encryption-key"))
     #expect(failure { _ = try Client(config: home.config) } == Seal.keyChanged)
     #expect(try home.runTool(["snapshots"]).errors == Seal.keyChanged + "\n")
-    _ = try Client(config: home.config, needsKey: false)            // where no key is needed, none is looked at
-    #expect(try KeyStore.status().present == false)                 // (this one is no key file at all)
+    _ = try Client(config: home.config, needsKey: false)            // the key isn't read when not needed
+    #expect(try KeyStore.status().present == false)                 // (the planted data isn't a key file)
 
-    // A key that goes in through the run tool is the one to go by.
+    // A key stored through the run tool is accepted.
     try Keychain.set(.encryptionKey, Data("NEW".utf8))
     _ = try Client(config: home.config)
 
@@ -202,9 +274,8 @@ extension PrivateHomeTests {
     try Keychain.set(.encryptionKey, key)
     _ = try Client(config: home.config)
 
-    // The seal is gone, or there never was one: whoever saw to that may have put a
-    // configuration and a key of their own in place, so neither is noted just for being there,
-    // whatever is started.
+    // No seal: whoever removed it may have planted their own config and key, so neither is
+    // trusted just for being there, whichever command runs.
     try FileManager.default.removeItem(at: Paths.seal)
     #expect(failure { _ = try Client(config: home.config) } == Seal.keyChanged)
     #expect(try KeyStore.status().foreign)
@@ -212,16 +283,16 @@ extension PrivateHomeTests {
     #expect(try home.runTool(["snapshots"]).errors == Seal.configChanged + "\n")
     #expect(try home.runTool(["--manual"]).status == Runner.Exit.notConfigured.rawValue)
     #expect(!FileManager.default.fileExists(atPath: Paths.seal.path))
-    // Taking over what an earlier version left is no command any more.
+    // `migrate` no longer exists.
     let migrate = try home.runTool(["migrate"])
     #expect(migrate.status == 64 && migrate.output.hasPrefix("usage:"))
     #expect(!FileManager.default.fileExists(atPath: Paths.seal.path))
 
-    // The owner says which ones count: the configuration with `seal` or with Done,
+    // The user approves the config with `seal` or Done,
     #expect(try home.runTool(["seal"]).status == 0)
     #expect(Seal.holds(home.config) && !Seal.holds(key: key))
     #expect(try home.runTool(["snapshots"]).errors == Seal.keyChanged + "\n")
-    // the key by importing the recovery copy.
+    // and the key by importing the recovery copy.
     #expect(try KeyStore.importKey(key) == KeyStore.Status(present: true, fingerprint: "aa:bb", created: nil))
     #expect(try home.runTool(["snapshots"]).output == "[]\n")
 }
@@ -240,10 +311,10 @@ extension PrivateHomeTests {
     #expect(restored.path == target.appendingPathComponent("letter.txt").path)
     #expect(try String(contentsOf: restored, encoding: .utf8) == "from the backup")
     #expect(isLocked(restored))
-    // A second one keeps both; the one that is there is not touched.
+    // Restoring again keeps both; the existing file is untouched.
     let second = try #require(try client.restore(snapshot: snapshot, archive: "Downloads.pxar", path: "letters/letter.txt", into: target))
     #expect(second.lastPathComponent == "letter 2.txt" && isLocked(second) && isLocked(restored))
-    // Nothing of the restore is left beside them.
+    // No restore leftovers.
     #expect(try FileManager.default.contentsOfDirectory(atPath: target.path).sorted() == ["letter 2.txt", "letter.txt"])
 }
 
@@ -252,8 +323,8 @@ extension PrivateHomeTests {
     defer { home.remove() }
     try Paths.createFolders()
     func there(_ item: URL) -> Bool { FileManager.default.fileExists(atPath: item.path) }
-    /// What a command leaves that is killed, or a Mac that loses power: a key on its way into
-    /// the Keychain, and the files of a check, one of them locked as it was backed up.
+    /// Leftovers of a killed command or power loss: a key on its way into the keychain, and a
+    /// check's restored files, one with the uchg flag.
     func leave() throws -> [URL] {
         let key = Paths.guarded.appendingPathComponent("key-\(UUID().uuidString)")
         let check = Paths.guarded.appendingPathComponent("check-\(UUID().uuidString)")
@@ -267,9 +338,8 @@ extension PrivateHomeTests {
     }
     let left = try leave()
 
-    // A folder this program is using, and one that another program is using: the run tool
-    // makes a key, as the helper does for the app, and its client takes its time over it. That
-    // command holds no lock a run would wait for.
+    // One scratch folder in use here, one in use by another process: the run tool creating a
+    // key (as the helper does for the app) with a slow client. That command takes no run lock.
     let mine = try Scratch(.check)
     try Data("restored".utf8).write(to: mine.folder.appendingPathComponent("file"))
     let slow = home.folder.appendingPathComponent("bin/slow-client")
@@ -301,24 +371,23 @@ extension PrivateHomeTests {
     #expect(theirs.lastPathComponent.hasPrefix("key-") && there(theirs))
 
     Scratch.removeLeftovers()
-    #expect(left.allSatisfy { !there($0) })                         // what nobody is using is gone, locked file and all;
-    #expect(there(mine.folder.appendingPathComponent("file")))      // what is in use stays, here
-    #expect(there(theirs))                                          // and in the other program,
+    #expect(left.allSatisfy { !there($0) })                         // unused leftovers gone, locked file too
+    #expect(there(mine.folder.appendingPathComponent("file")))      // in use here: kept
+    #expect(there(theirs))                                          // in use by the other process: kept
     try Data().write(to: home.folder.appendingPathComponent("go-on"))
     making.waitUntilExit()
-    #expect(making.terminationStatus == 0)                          // which makes its key
+    #expect(making.terminationStatus == 0)
     #expect(try KeyStore.status().fingerprint == "aa:bb:cc")
-    #expect(!there(theirs))                                         // and removes its folder itself.
+    #expect(!there(theirs))                                         // it cleans up its own folder
     mine.remove()
     #expect(!there(mine.folder))
 
-    // A run clears up as well, before it looks at anything else: this one stops at a
-    // configuration the app did not store.
+    // A run also cleans up first, even when it then stops at an unsealed config.
     let again = try leave()
     try JSONEncoder().encode(home.config).write(to: Paths.config)
     #expect(try home.runTool(["--manual"]).status == Runner.Exit.notConfigured.rawValue)
     #expect(again.allSatisfy { !there($0) })
-    // What else lies there is not touched.
+    // Nothing else is touched.
     #expect(there(Paths.clientHome) && there(Paths.lock))
 }
 
@@ -326,7 +395,7 @@ extension PrivateHomeTests {
     let home = try Home()
     defer { home.remove() }
     _ = try Client(config: home.config).snapshots()
-    // launchd gives a job no hard limit, and the client keeps that many files open, less a few.
+    // launchd sets no hard limit on open files, and the client opens up to the limit minus a few.
     let limit = try String(contentsOf: home.folder.appendingPathComponent("open-files"), encoding: .utf8)
     #expect((Int(limit.trimmingCharacters(in: .whitespacesAndNewlines)) ?? .max) <= 8192, "\(limit)")
 }
@@ -343,7 +412,7 @@ extension PrivateHomeTests {
 @Test func theNamesInASnapshotGoToTheIndexLineByLine() throws {
     let home = try Home()
     defer { home.remove() }
-    // As the client lists an archive: one item to a line, the last line without its end.
+    // Client output format: one JSON item per line, no trailing newline.
     try home.write(#"""
         {"path":"Invoices","type":"directory","mtime":1}
         {"path":"Invoices/2026 \"final\".pdf","type":"file","mtime":2,"size":3}
@@ -358,9 +427,9 @@ extension PrivateHomeTests {
     #expect(items[1] == .init(archive: "Downloads.pxar", path: #"Invoices/2026 "final".pdf"#, type: "file", mtime: 2, size: 3))
     #expect(items[3] == .init(archive: "me.pxar", path: "Invoices", type: "directory", mtime: 1, size: nil))
     #expect(items[5].path == "Fotos été/a.jpg")
-    // Nothing but the index is left in its folder, and a second asking reads it without the client.
+    // Only the index file remains; a second call reuses it without running the client.
     #expect(try FileManager.default.contentsOfDirectory(atPath: Paths.index.path) == [file.lastPathComponent])
-    // The folder is with what no other program is to read, and marked so that no backup takes it.
+    // The index lives in the guarded folder and is excluded from Time Machine.
     #expect(Paths.index.path.hasPrefix(Paths.guarded.path))
     #expect(getxattr(Paths.index.path, SampleCheck.timeMachineExclusion, nil, 0, 0, XATTR_NOFOLLOW) >= 0)
     try FileManager.default.removeItem(at: home.folder.appendingPathComponent("client-calls"))
@@ -378,10 +447,10 @@ extension PrivateHomeTests {
     }.joined(separator: ",") + "]", to: "snapshots")
     let client = try Client(config: home.config)
 
-    // The later snapshot has no such folder: the file has one version, from the earlier one.
+    // "No such path" in the later snapshot just means one version.
     try home.write("no such path in Downloads.pxar.didx: letters", to: "list-error")
     #expect(try client.versions(archive: "Downloads.pxar", path: "letters/a.txt").map(\.snapshot) == [snapshot])
-    // The server goes away while the snapshots are looked through: that is said, not shown as a shorter list.
+    // A connection error is thrown, not hidden as a shorter list.
     try home.write("connection refused", to: "list-error")
     #expect(failure { _ = try client.versions(archive: "Downloads.pxar", path: "letters/a.txt") } == "connection refused")
 }
@@ -389,11 +458,11 @@ extension PrivateHomeTests {
 @Test func aCommandAnswersOnlyTheCallersItsEntryNames() throws {
     let home = try Home()
     defer { home.remove() }
-    // The app gets what the Backups window and the settings ask for,
+    // The app may call what the Backups window and settings need,
     #expect(try home.runTool(["snapshots"], asTheApp).output == "[]\n")
     #expect(try home.runTool(["setup-status"], asTheApp).status == 0)
-    // and nothing else: no run, no helper, nothing that is for a terminal or for root. Whoever
-    // connects to the helper of a build no developer signed gets no more than the app.
+    // and nothing else: no runs, no helper, no terminal or root commands. An unverified caller of
+    // an unsigned build's helper gets no more than the app.
     for who in [asTheApp, unchecked] {
         for arguments in [[], ["--manual"], ["--full"], ["serve"], ["status"], ["check"], ["seal"],
                           ["certificate", "127.0.0.1", "1"], ["restore-daemon"], ["restore-home", "me", "repository", "key.json"]] {
@@ -402,10 +471,10 @@ extension PrivateHomeTests {
             #expect(refused.errors == "\(arguments.first ?? "A backup run") is started from a terminal or by launchd, not by the app.\n")
         }
     }
-    #expect(State.load().last == nil)                               // no run left a record
-    #expect(try home.runTool(["status"]).output == "no run yet\n")  // which a terminal may ask for
+    #expect(State.load().last == nil)                               // no run happened
+    #expect(try home.runTool(["status"]).output == "no run yet\n")  // `status` works from a terminal
 
-    // What is for root says so to anyone else, with how it is used, and does nothing.
+    // Root-only commands print usage for non-root callers and do nothing.
     try #require(geteuid() != 0)
     for name in ["restore-daemon", "restore-home"] {
         let refused = try home.runTool([name, "me", "repository", "key.json"])
@@ -421,49 +490,48 @@ extension PrivateHomeTests {
     let key = Data(#"{"kdf":null,"created":"2026-01-02T03:04:05+01:00","data":"bm90IGEgcmVhbCBrZXk=","fingerprint":"aa:bb:cc"}"#.utf8)
     let stored = home.folder.appendingPathComponent("secrets/encryption-key")
 
-    // Started as a program, and over the helper of a build no developer signed, where any
-    // program of the owner can be at the other end: nothing is read before the owner said yes.
+    // Launched directly, or via an unsigned build's helper (any process of the user could be the
+    // caller): nothing is read until the user confirms.
     for who in [[:], unchecked] {
         let asked = who.merging(saysNo) { $1 }
-        #expect(try home.runTool(["snapshots"], asked).errors == "Not confirmed: list your backups\n")
-        #expect(try home.runTool(["list", snapshot, "Downloads.pxar"], asked).errors == "Not confirmed: read the names in your backups\n")
-        #expect(try home.runTool(["restore", snapshot, "Downloads.pxar", "a.txt", home.folder.path], asked).errors
-                == "Not confirmed: restore files from your backups\n")
-        #expect(!FileManager.default.fileExists(atPath: home.folder.appendingPathComponent("client-calls").path))   // no client was started
-        // Measuring reads the names in any folder the tool can read.
-        #expect(try home.runTool(["sizes", folder], asked).errors == "Not confirmed: read the names and sizes of what is in your folders\n")
+        #expect(try home.runTool(["snapshots"], asked).errors == question("list your backups", who) + "\n")
+        #expect(try home.runTool(["list", snapshot, "Downloads.pxar"], asked).errors == question("read the names in your backups", who) + "\n")
+        #expect(try home.runTool(["restore", snapshot, "Downloads.pxar", "a.txt", "/tmp/restored"], asked).errors
+                == question("restore files from your backups into “/tmp/restored”", who) + "\n")
+        #expect(!FileManager.default.fileExists(atPath: home.folder.appendingPathComponent("client-calls").path))   // client never started
+        // `sizes` can read names in any folder the tool can access.
+        #expect(try home.runTool(["sizes", folder], asked).errors.hasPrefix(question("read the names and sizes of what is in “", who)))
         #expect(FolderSizes.load(for: folder) == nil)
-        // What gives nothing away asks nothing.
+        // Commands that reveal nothing don't prompt.
         #expect(try home.runTool(["setup-status"], asked).status == 0)
-        // And with a yes it is done.
+        // Confirmed: it runs.
         #expect(try home.runTool(["snapshots"], who).output == "[]\n")
         try FileManager.default.removeItem(at: home.folder.appendingPathComponent("client-calls"))
     }
 
-    // The app is not asked,
+    // The app isn't prompted,
     let app = asTheApp.merging(saysNo) { $1 }
     #expect(try home.runTool(["snapshots"], app).output == "[]\n")
     #expect(try home.runTool(["sizes", folder], app).status == 0)
     #expect(FolderSizes.load(for: folder) != nil)
-    // except before a key takes the place of another.
+    // except before replacing an existing key.
     #expect(try home.runTool(["set-key"], app, input: key).errors == "Not confirmed: replace the encryption key of your backups\n")
     #expect(try Data(contentsOf: stored) == Data("KEY".utf8))
 
-    // A first key from the app goes in without a question; from anyone else it is confirmed.
+    // A first key from the app needs no prompt; from anyone else it does.
     try FileManager.default.removeItem(at: stored)
     for who in [[:], unchecked] {
-        #expect(try home.runTool(["set-key"], who.merging(saysNo) { $1 }, input: key).errors == "Not confirmed: set the encryption key of your backups\n")
+        #expect(try home.runTool(["set-key"], who.merging(saysNo) { $1 }, input: key).errors == question("set the encryption key of your backups", who) + "\n")
         #expect(!FileManager.default.fileExists(atPath: stored.path))
     }
     #expect(try home.runTool(["set-key"], app, input: key).output.contains(#""fingerprint":"aa:bb:cc""#))
     #expect(try Data(contentsOf: stored) == key)
 
-    // The token the app stores after a restore of the home folder goes in without a question;
-    // from anyone else it is confirmed.
+    // Same for the token the app stores after a home folder restore.
     let token = home.folder.appendingPathComponent("secrets/token")
     for who in [[:], unchecked] {
         #expect(try home.runTool(["set-token"], who.merging(saysNo) { $1 }, input: Data("other".utf8)).errors
-                == "Not confirmed: replace the API token of your backups\n")
+                == question("replace the API token of your backups", who) + "\n")
     }
     #expect(try home.runTool(["set-token"], app, input: Data("restored".utf8)).output == #"{"stored":"token"}"# + "\n")
     #expect(try Data(contentsOf: token) == Data("restored".utf8))
@@ -475,7 +543,7 @@ extension PrivateHomeTests {
     #expect(!callers.holds(getpid()))
     callers.note(getpid())
     #expect(callers.holds(getpid()))
-    // Another program is asked about anew, and so is whatever gets the id of one that has ended.
+    // Other processes need their own confirmation, including one that reuses a dead process's pid.
     let other = try Child(URL(fileURLWithPath: "/bin/sleep"), ["30"])
     #expect(!callers.holds(other.pid))
     callers.note(other.pid)

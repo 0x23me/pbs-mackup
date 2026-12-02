@@ -43,7 +43,9 @@ Not in the backup and so not back: the apps (install them again), Full Disk Acce
 permissions in Privacy & Security, background items apps register themselves (they come back
 when you open the app), what is excluded from Time Machine, caches, and keychain items
 that belong to the old Mac's hardware. iCloud Drive and other cloud storage are left out of the
-restore; they sync again once you sign in. PBS Mackup's next run reads everything.
+restore; they sync again once you sign in. Files set to run as their owner or group (setuid,
+setgid) come back without that, and device files not at all: a home folder has no use for
+them, and in a prepared backup they would be a way to root. PBS Mackup's next run reads everything.
 
 ## Mac Settings (beta)
 

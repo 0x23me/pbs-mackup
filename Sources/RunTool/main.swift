@@ -3,63 +3,93 @@ import LocalAuthentication
 import os
 import PBSMackupKit
 
-// pbs-mackup-run makes one backup run and exits; launchd starts it that way. With a command it
-// does one thing. `commands` below is the list of what the tool takes, and says of each who may
-// ask for it. The app asks over the connection of the helper job (`serve`), which takes
-// messages from nobody but the app. Anyone else starts the tool as a program, as the owner does
-// at a terminal and as any other program of the owner can: there a command that reads the
-// backups or changes the settings or the secrets first has the owner confirm with Touch ID or
-// the password. So does the helper of a build no developer signed, which cannot tell the app
-// from any other program. `carryOut` is the one way to a command for all of them.
+// pbs-mackup-run: with no arguments, does one backup run and exits (how launchd starts it).
+// Otherwise runs one command from `commands`, which also lists who may call each.
+// The app calls over the helper job's XPC connection (`serve`), which only accepts the app.
+// Anyone else runs the tool directly (a terminal, or any process of the user), so commands that
+// read backups or change settings or secrets first require Touch ID or the password. The same
+// applies to the helper of an unsigned build, which can't tell the app from other processes.
+// Every call goes through `carryOut`.
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
-/// Who asks for a command. `Command.callers` names the ones a command is for.
 enum Caller {
-    /// Whoever started the tool as a program of the owner: the owner at a terminal, launchd for
-    /// one of the owner's jobs, any other program of the owner.
+    /// Started directly as the user: a terminal, a launchd user job, or any other process.
     case terminal
-    /// The app, over the helper's connection.
+    /// The app, over the helper's XPC connection.
     case app
-    /// Whoever started the tool as root: an administrator with sudo, launchd for its daemon.
+    /// Started as root: sudo, or launchd for the daemon.
     case root
 }
 
-/// One call of a command.
 struct Call {
-    /// The command's name and what follows it.
+    /// argv, starting with the command name.
     let arguments: [String]
-    /// What the command finds in the place of standard input.
+    /// stdin.
     let input: () -> Data
     let caller: Caller
-    /// Whether the owner confirms what the command has confirmed (`Command.confirm`). Not for
-    /// the app where macOS has checked by its signature that it is the app. For everyone else:
-    /// who starts the tool as a program, and who comes over the helper's connection of a build
-    /// no developer signed, where there is no signature to check and so no telling who it is.
+    /// Whether to ask the user for `Command.confirm`. False only for the app when macOS has
+    /// verified its signature (or the user already confirmed this process); true for direct
+    /// runs and for the helper of an unsigned build, where the caller can't be identified.
     let confirms: Bool
-    /// Whether macOS has checked by its signature that the caller is the app. A program the
-    /// owner confirmed once over the helper of a build no developer signed is not asked again
-    /// (`confirms` is false), but nothing vouches for it: what asks whoever is not vouched for,
-    /// a first key say, still asks it.
+    /// Whether macOS verified by signature that the caller is the app. A process confirmed once
+    /// in an unsigned build isn't asked again (`confirms` is false) but is still not vouched
+    /// for, so checks that apply to unvouched callers (e.g. setting a first key) still ask.
     let vouched: Bool
-    /// Called once the owner has confirmed this call.
+    /// The calling process (parent, or XPC peer), named in the prompt. Nil if unknown.
+    let asker: pid_t?
+    /// Called after the user confirms.
     var confirmed: () -> Void = {}
 }
 
 func json<T: Encodable>(_ value: T) throws -> Data { try JSONEncoder.iso8601.encode(value) }
 
-/// Has the owner confirm with Touch ID or the login password. The Keychain hands the token and
-/// the key to this tool without asking and any program of this user can start this tool, so
-/// this question is what keeps such a program from them. `reason` ends the sentence "… is
-/// trying to". A Mac without a password has nothing to ask for and goes ahead.
-func confirmOwner(to reason: String) throws {
+/// Sanitizes caller-supplied text for the prompt: one line, no control/bidi format characters
+/// or quotes that could reorder or break out of the quoting, truncated in the middle if long.
+func shown(_ text: String, atMost most: Int = 60) -> String {
+    var plain = String.UnicodeScalarView()
+    for scalar in text.unicodeScalars {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator: plain.append(" ")
+        default: plain.append("“”\"".unicodeScalars.contains(scalar) ? "'" : scalar)
+        }
+    }
+    let line = String(plain)
+    guard line.count > most else { return line }
+    return line.prefix(most / 2 - 1) + "…" + line.suffix(most / 2)
+}
+
+/// A path argument for the prompt: standardized, with ~ for home, quoted.
+func shown(file: String) -> String {
+    "“" + shown((URL(fileURLWithPath: file).standardizedFileURL.path as NSString).abbreviatingWithTildeInPath) + "”"
+}
+
+/// Prompt text for `call`. The dialog reads "<run tool> is trying to <question>.", and the run
+/// tool carries the app's name. So unless the caller is vouched for, prefix that it's another
+/// program; otherwise a process could run the tool just when the user expects a prompt from the
+/// app (e.g. Save Recovery File) and get an identical one. The self-reported name may be a lie;
+/// "not the app" is not.
+func question(_ reason: String, for call: Call) -> String {
+    guard !call.vouched else { return reason }
+    // A direct run is never the app (it uses the helper). Over an unsigned build's helper, it
+    // may or may not be.
+    var asker = call.caller == .app ? "a program that may not be the PBS Mackup app" : "a program other than the PBS Mackup app"
+    if let name = call.asker.flatMap(Asker.name) { asker += ", one that calls itself “\(shown(name))”" }
+    return "act for \(asker), and \(reason)"
+}
+
+/// Asks for Touch ID or the login password. The Keychain gives this tool the token and key
+/// without prompting, and any process of the user can run it, so this prompt is what protects
+/// them. `reason` completes "… is trying to". With no password set, proceeds without asking.
+func confirmOwner(_ call: Call, to reason: String) throws {
+    let asked = question(reason, for: call)
     #if DEBUG
-    // Tests and development keep their secrets in files under PBS_MACKUP_HOME and never show a
-    // question. A test that wants to know whether one would be shown has it turned down.
+    // Tests keep secrets in files under PBS_MACKUP_HOME and never prompt.
+    // PBS_MACKUP_CONFIRM=refuse lets a test detect that a prompt would have been shown.
     let environment = ProcessInfo.processInfo.environment
     if environment["PBS_MACKUP_HOME"] != nil {
         guard environment["PBS_MACKUP_CONFIRM"] != "refuse" else {
-            throw Failure(description: "Not confirmed: \(reason)")
+            throw Failure(description: "Not confirmed: \(asked)")
         }
         return
     }
@@ -67,30 +97,27 @@ func confirmOwner(to reason: String) throws {
     let context = LAContext()
     let answered = DispatchSemaphore(value: 0)
     var refusal: Error?
-    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { confirmed, error in
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: asked) { confirmed, error in
         if !confirmed { refusal = error ?? LAError(.authenticationFailed) }
         answered.signal()
     }
-    withExtendedLifetime(context) { answered.wait() }      // the question goes away with its context
+    withExtendedLifetime(context) { answered.wait() }      // the prompt dies with its context
     if let refusal, (refusal as? LAError)?.code != .passcodeNotSet {
         throw Failure(description: "Nothing was done, because macOS did not confirm that it is you: \(refusal.localizedDescription)")
     }
 }
 
-/// Before a key goes into the Keychain. A key that takes the place of another is confirmed
-/// whoever asks, the app included: with a key of its own in there, another program could read
-/// every later backup and the owner's recovery copy none. A first key is confirmed when it is
-/// not known to come from the app: "first" is only what the Keychain says, and any program can
-/// delete an item.
+/// Call before storing a key. Replacing a key always asks, even for the app: an attacker's key
+/// would let them read all later backups and make the user's recovery copy useless. A first key
+/// asks unless the caller is vouched for, since any process can delete the existing item.
 func confirmKeyChange(_ call: Call) throws {
     if try Keychain.get(.encryptionKey) != nil {
-        try confirmOwner(to: "replace the encryption key of your backups")
+        try confirmOwner(call, to: "replace the encryption key of your backups")
     } else if !call.vouched {
-        try confirmOwner(to: "set the encryption key of your backups")
+        try confirmOwner(call, to: "set the encryption key of your backups")
     }
 }
 
-/// One backup run.
 func backUp(_ config: Config, _ trigger: Trigger, readEverything: Bool = false) -> Never {
     let runner = Runner(config: config, trigger: trigger, readEverything: readEverything)
     var sources: [DispatchSourceSignal] = []
@@ -104,39 +131,45 @@ func backUp(_ config: Config, _ trigger: Trigger, readEverything: Bool = false) 
     withExtendedLifetime(sources) { exit(runner.run().rawValue) }
 }
 
-/// One thing the tool does. The usage text and the choice of what to run both come from
-/// `commands`, so a new command is one entry there.
+/// A command. Usage text and dispatch both come from `commands`, so adding a command is one
+/// entry there.
 struct Command {
-    /// The first argument; nil for none at all.
+    /// argv[1]; nil for no arguments.
     let name: String?
-    /// What follows the name, as the usage text shows it.
+    /// Argument synopsis for the usage text.
     var arguments = ""
-    /// How many arguments may follow the name. Where nothing is said they are not counted.
+    /// Allowed number of arguments after the name.
     var count = 0...Int.max
     let what: String
-    /// Who may ask for it; anyone else is refused before anything is done, see `carryOut`.
-    /// Nobody where nothing is said, so that a new command says whom it is for.
+    /// Allowed callers; others are refused up front (see `carryOut`). Empty by default so every
+    /// command must state it.
     var callers: Set<Caller> = []
-    /// What the owner is asked to confirm when the command is not known to come from the app
-    /// (`Call.confirms`); it ends the sentence "… is trying to". Nil for a command that gives
-    /// nothing away and changes nothing that matters, and for one that asks by itself.
-    var confirm: String? = nil
+    /// Prompt shown when `Call.confirms`. Nil for harmless commands and for those that prompt
+    /// themselves.
+    var confirm: Reason? = nil
     let run: Run
 
+    /// Completes "… is trying to". May include call details (e.g. the restore target); the
+    /// argument count has been checked by then.
+    struct Reason: ExpressibleByStringLiteral {
+        let text: (Call) -> String
+        init(stringLiteral text: String) { self.text = { _ in text } }
+        init(_ text: @escaping (Call) -> String) { self.text = text }
+    }
+
     enum Run {
-        /// A backup run: only ever a program of its own, started by launchd or by hand.
+        /// Always its own process, started by launchd or by hand.
         case backup(Trigger, readEverything: Bool)
-        /// The helper, which answers the app; what launchd starts for it.
+        /// The XPC helper, started by launchd.
         case serve
         case plain((Call) throws -> Data)
-        /// Needs the configuration, and only goes by one the app or the tool stored.
+        /// Needs the config, and only a sealed one.
         case configured((Call, Config) throws -> Data)
     }
 }
 
 let commands: [Command] = [
-    // A run and the helper are programs of their own, which launchd starts as it starts anything
-    // of the owner's; nobody asks the helper for them.
+    // Backup runs and the helper are separate processes started by launchd, never via the helper.
     Command(name: nil, what: "one scheduled run (what launchd starts)", callers: [.terminal], run: .backup(.scheduled, readEverything: false)),
     Command(name: "--manual", what: "one run started by hand: ignores the battery condition and the interval",
             callers: [.terminal], run: .backup(.manual, readEverything: false)),
@@ -146,8 +179,7 @@ let commands: [Command] = [
     Command(name: "status", what: "print the state file", callers: [.terminal],
             run: .plain { _ in (try? Data(contentsOf: Paths.state)) ?? Data("no run yet".utf8) }),
 
-    // What follows prints JSON. The app asks for the ones that name it; whoever is not known to
-    // be the app has the owner confirm first.
+    // The rest print JSON. Callers not verified as the app must confirm first.
     Command(name: "snapshots", what: "the snapshots, newest first", callers: [.app, .terminal], confirm: "list your backups",
             run: .configured { _, config in try json(Client(config: config).snapshots()) }),
     Command(name: "settings", arguments: "<snapshot>", count: 1...1, what: "the settings manifest of a snapshot",
@@ -162,7 +194,7 @@ let commands: [Command] = [
             }),
     Command(name: "restore", arguments: "<snapshot> <archive> <path> <folder> [keep-both|replace|skip]", count: 4...5,
             what: "restore one item into a folder; keep-both when not said",
-            callers: [.app, .terminal], confirm: "restore files from your backups",
+            callers: [.app, .terminal], confirm: Command.Reason { call in "restore files from your backups into \(shown(file: call.arguments[4]))" },
             run: .configured { call, config in
                 struct Restored: Encodable { let restored: String? }
                 let arguments = call.arguments
@@ -185,11 +217,12 @@ let commands: [Command] = [
                 try json(["index": Client(config: config).index(snapshot: call.arguments[1],
                                                                 archives: Array(call.arguments.dropFirst(2))).path])
             }),
-    // With Full Disk Access the tool reads any folder, Mail and Messages included, and the file
-    // it writes names what is big in there: the owner confirms this one as well.
+    // With Full Disk Access this can read any folder (Mail, Messages, ...) and the output lists
+    // what's in it, so it needs confirmation too.
     Command(name: "sizes", arguments: "<folder>", count: 1...1,
             what: "measure a folder and what is in it, for choosing what to leave out; prints the file",
-            callers: [.app, .terminal], confirm: "read the names and sizes of what is in your folders",
+            callers: [.app, .terminal],
+            confirm: Command.Reason { call in "read the names and sizes of what is in \(shown(file: call.arguments[1]))" },
             run: .plain { call in try json(["sizes": FolderSizes.measure(call.arguments[1]).save().path]) }),
     Command(name: "check", what: #"{"ok":true} when the server accepts repository, namespace and token"#,
             callers: [.terminal],
@@ -201,7 +234,7 @@ let commands: [Command] = [
             what: #"store the settings on standard input, {"config":{…},"token":"…"}, once the server accepts them; without "token" the stored one is tried"#,
             callers: [.app, .terminal], confirm: "change where your backups go",
             run: .plain { call in
-                /// `config` as in config.json; `token` only when a new one was typed in.
+                /// `token` is only set when the user entered a new one.
                 struct Candidate: Decodable { let config: Config, token: String? }
                 guard let candidate = try? JSONDecoder().decode(Candidate.self, from: call.input()) else {
                     throw Failure(description: #"Standard input should be {"config":{…},"token":"…"}, with the configuration as in config.json."#)
@@ -215,8 +248,8 @@ let commands: [Command] = [
                 try Seal.set(config: Config.load())
                 return try json(["ok": true])
             }),
-    // The app stores a token this way only after a restore of the home folder, with the token
-    // the restore has just worked with; the settings window goes by `accept`.
+    // The app only uses this after restoring a home folder, to store the token the restore
+    // used. Settings uses `accept`.
     Command(name: "set-token", what: "store the API token secret from standard input in the Keychain",
             callers: [.app, .terminal], confirm: "replace the API token of your backups",
             run: .plain { call in
@@ -235,7 +268,7 @@ let commands: [Command] = [
             what: #"store the key file that is locked with a passphrase, from standard input as {"key":"…","passphrase":"…"}, without the passphrase"#,
             callers: [.app, .terminal],
             run: .plain { call in
-                /// `key` is the text of the key file, or of a paper key.
+                /// `key` is the key file's text, or a paper key.
                 struct Locked: Decodable { let key: String, passphrase: String }
                 guard let locked = try? JSONDecoder().decode(Locked.self, from: call.input()) else {
                     throw Failure(description: #"Standard input should be {"key":"…","passphrase":"…"}, with the text of the key file."#)
@@ -258,14 +291,14 @@ let commands: [Command] = [
             what: "write the recovery copy of the key, once the owner has confirmed with Touch ID or the password",
             callers: [.app, .terminal],
             run: .plain { call in
-                try confirmOwner(to: "export the encryption key of your backups")
+                try confirmOwner(call, to: "export the encryption key of your backups to \(shown(file: call.arguments[1]))")
                 try KeyStore.export(to: URL(fileURLWithPath: call.arguments[1]))
                 return try json(["exported": call.arguments[1]])
             }),
     Command(name: "paper-key", what: "the key as text to print, once the owner has confirmed with Touch ID or the password",
             callers: [.app, .terminal],
-            run: .plain { _ in
-                try confirmOwner(to: "print the encryption key of your backups")
+            run: .plain { call in
+                try confirmOwner(call, to: "print the encryption key of your backups")
                 return try json(["text": KeyStore.paperKey(subject: (try? Config.load())?.backupID ?? "this Mac")])
             }),
     Command(name: "setup-status", what: "which of configuration, token and key exist", callers: [.app, .terminal],
@@ -279,7 +312,7 @@ let commands: [Command] = [
             run: .plain { _ in
                 RestoreService.serve()
             }),
-    // Root runs it with sudo, which has the administrator's password already; nothing more is asked.
+    // Run via sudo, which already asked for the admin password; no extra prompt.
     Command(name: "restore-home", arguments: restoreHomeArguments,
             what: "with sudo, from another administrator: a user's whole home folder back from a backup, on a new Mac",
             callers: [.root],
@@ -301,7 +334,6 @@ let commands: [Command] = [
             }),
 ]
 
-/// How the tool, or the one command that was called wrongly, is used.
 func usageText(_ shown: [Command]) -> String {
     var lines = ["usage:"]
     for command in shown {
@@ -316,12 +348,11 @@ func usage(_ shown: [Command]) -> Never {
     exit(64)
 }
 
-/// Why a call ended before its command ran, where the command line has an exit status of its
-/// own for it. The app gets the sentence, like any other error.
+/// Early exits that get their own exit status on the command line. The app just gets the
+/// message, like any other error.
 enum Stopped: Error, CustomStringConvertible {
-    /// Called with the wrong number of arguments: how the command is used.
+    /// Wrong argument count; carries the usage text.
     case usage(String)
-    /// There is no configuration to go by: what is wrong with it.
     case notConfigured(String)
 
     var description: String {
@@ -331,7 +362,6 @@ enum Stopped: Error, CustomStringConvertible {
     }
 }
 
-/// What a caller is told that asks for a command which is not for it.
 func refusal(_ command: Command, to caller: Caller) -> String {
     let name = command.name ?? "A backup run"
     switch caller {
@@ -344,11 +374,9 @@ func refusal(_ command: Command, to caller: Caller) -> String {
     }
 }
 
-/// Does one call of a command, and is the one way to a command: the helper and the command
-/// line both come through here. In this order: whether this caller may ask for the command at
-/// all, the configuration where one is needed (a missing one is said first, whatever else is
-/// wrong with the call), the number of arguments, the owner's confirmation, and whether the
-/// configuration is one the app or the tool stored. A backup run and the helper do not return.
+/// Single entry point for every command, from both the helper and the command line.
+/// Checks in order: caller allowed, config present if needed (reported before anything else),
+/// argument count, user confirmation, config sealed. Backup runs and `serve` never return.
 func carryOut(_ command: Command, _ call: Call) throws -> Data {
     guard command.callers.contains(call.caller) else { throw Failure(description: refusal(command, to: call.caller)) }
     func configuration() throws -> Config {
@@ -361,7 +389,7 @@ func carryOut(_ command: Command, _ call: Call) throws -> Data {
     }
     func confirm() throws {
         if call.confirms, let reason = command.confirm {
-            try confirmOwner(to: reason)
+            try confirmOwner(call, to: reason.text(call))
             call.confirmed()
         }
     }
@@ -372,7 +400,7 @@ func carryOut(_ command: Command, _ call: Call) throws -> Data {
     case .backup(let trigger, let readEverything):
         let config = try configuration()
         try countArguments()
-        // Whether its configuration is one to go by the run finds out itself, and says so in its record.
+        // The run checks the seal itself and records the result.
         backUp(config, trigger, readEverything: readEverything)
     case .plain(let run):
         try countArguments()
@@ -387,13 +415,11 @@ func carryOut(_ command: Command, _ call: Call) throws -> Data {
     }
 }
 
-/// Answers the app. In a build a developer signed, every message on a connection comes from a
-/// program macOS has checked against the app's signature (`HelperConnection.restrict`), so
-/// nothing here asks the owner to confirm, except the commands that do so whoever asks. A build
-/// that is only signed ad hoc has no signature to check against, and any program of the owner
-/// can connect: there the owner confirms as for a call from a terminal, once for each running
-/// program that connects (`ConfirmedCallers`), so that the app's windows do not ask at every
-/// click. What changes or hands out the key asks every time all the same.
+/// XPC service for the app. In a signed build macOS verifies every peer against the app's
+/// signature (`HelperConnection.restrict`), so nothing prompts except commands that always do.
+/// In an ad-hoc signed build any process of the user can connect, so callers confirm as from a
+/// terminal, once per running process (`ConfirmedCallers`) so the app doesn't prompt on every
+/// click. Key changes and exports still prompt every time.
 final class Helper: NSObject, NSXPCListenerDelegate, HelperProtocol {
     private let log = Logger(subsystem: Identity.bundleID, category: "helper")
     private var callers = ConfirmedCallers()
@@ -416,20 +442,20 @@ final class Helper: NSObject, NSXPCListenerDelegate, HelperProtocol {
             let pid = NSXPCConnection.current()?.processIdentifier
             let known = lock.withLock { pid.map(callers.holds) ?? false }
             var call = Call(arguments: arguments, input: { input ?? Data() }, caller: .app,
-                            confirms: !vouched && !known, vouched: vouched)
+                            confirms: !vouched && !known, vouched: vouched, asker: pid)
             call.confirmed = { [self] in if let pid { lock.withLock { callers.note(pid) } } }
             let answer = try carryOut(command, call)
             log.notice("\(name, privacy: .public): done")
             reply(answer, nil)
         } catch {
-            // The error can name files; the command cannot.
+            // Errors may contain file names, so keep them private; the command name is safe.
             log.error("\(name, privacy: .public): failed: \(String(describing: error))")
             reply(nil, "\(error)")
         }
     }
 
     static func serve() -> Never {
-        // What a call left that was stopped halfway, a key on its way into the Keychain say.
+        // Clean up after calls killed midway (e.g. a key being imported).
         Scratch.removeLeftovers()
         let helper = Helper()
         let listener = NSXPCListener(machServiceName: Identity.helperLabel)
@@ -443,18 +469,20 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 guard let command = commands.first(where: { $0.name == arguments.first }) else { usage(commands) }
 let started: Caller = geteuid() == 0 ? .root : .terminal
 #if DEBUG
-// A development build of the app has no helper job and starts the tool as a program, and says
-// so. "unchecked" is for the tests: the app's place as the helper of a build no developer
-// signed sees it, where nothing vouches that it is the app.
+// A dev build of the app has no helper job, so it runs the tool directly with PBS_MACKUP_APP
+// set. "unchecked" (for tests) simulates the app calling an unsigned build's helper, where
+// nothing vouches for the caller.
 let asApp = ProcessInfo.processInfo.environment["PBS_MACKUP_APP"]
 let call = Call(arguments: arguments, input: { FileHandle.standardInput.readDataToEndOfFile() },
-                caller: asApp == nil ? started : .app, confirms: asApp == nil || asApp == "unchecked", vouched: asApp == "1")
+                caller: asApp == nil ? started : .app, confirms: asApp == nil || asApp == "unchecked", vouched: asApp == "1",
+                asker: getppid())
 #else
-let call = Call(arguments: arguments, input: { FileHandle.standardInput.readDataToEndOfFile() }, caller: started, confirms: true, vouched: false)
+let call = Call(arguments: arguments, input: { FileHandle.standardInput.readDataToEndOfFile() }, caller: started, confirms: true, vouched: false,
+                asker: getppid())
 #endif
 
-// Prints what the command made. Its error goes to standard error; how it is used and that
-// there is no configuration are said on standard output, each with an exit status of its own.
+// Output to stdout; errors to stderr. Usage and not-configured go to stdout with their own
+// exit statuses.
 do {
     FileHandle.standardOutput.write(try carryOut(command, call) + Data("\n".utf8))
     exit(0)

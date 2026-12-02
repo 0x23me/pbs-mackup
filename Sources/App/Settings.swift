@@ -2,8 +2,8 @@ import AppKit
 import PBSMackupKit
 import SwiftUI
 
-/// Setup and settings: where to back up to, what to back up, the encryption key and its
-/// recovery copy, and Full Disk Access. Nothing is saved before the server accepted the values.
+/// Setup and settings: server, folders, encryption key and recovery copy, Full Disk Access.
+/// Nothing is saved until the server accepts the connection.
 @MainActor
 final class SettingsModel: ObservableObject {
     struct SetupStatus: Decodable {
@@ -14,16 +14,16 @@ final class SettingsModel: ObservableObject {
     @Published var repository = ""
     @Published var namespace = ""
     @Published var backupID = SettingsModel.defaultBackupID
-    /// Empty means: keep the token that is stored.
+    /// Empty keeps the stored token.
     @Published var token = ""
     @Published var sources: [String] = []
-    /// What to leave out, as the client takes it; see `LeaveOut`.
+    /// Exclude rules in client syntax; see `LeaveOut`.
     @Published var rules: [String] = [] { didSet { recount() } }
     @Published var intervalMinutes = 60
-    /// The last measurement of each backed-up folder, and which are being measured now.
+    /// Latest measurement per backed-up folder, and the folders being measured now.
     @Published var measured: [String: FolderSizes] = [:] { didSet { recount() } }
     @Published var measuring: Set<String> = []
-    /// What the rules make of the measurements; kept because the list is redrawn often.
+    /// Rules applied to the measurements; cached because the list redraws often.
     @Published private(set) var rows: [String: [LeaveOut.Item]] = [:]
     @Published private(set) var tally = LeaveOut.Tally()
     @Published private(set) var suggestions: [Suggestions.Suggestion] = []
@@ -32,17 +32,17 @@ final class SettingsModel: ObservableObject {
     enum Tab { case backup, server, key, beta }
     @Published var status: SetupStatus?
     @Published var fullDiskAccess = FullDiskAccess.granted
-    /// Beta features: the Mac Settings layer, see `Config.macSettings`.
+    /// Beta: the Mac Settings layer, see `Config.macSettings`.
     @Published var macSettings = false {
         didSet { if macSettings && loginItems == nil { Task { await checkLoginItems() } } }
     }
-    /// Whether a run may read the "Open at Login" list; nil until it was checked.
+    /// Whether a run may read the "Open at Login" list; nil until checked.
     @Published var loginItems: LoginItems.Permission?
     @Published var busy = false
     @Published var message = ""
-    /// Why the last action on the Encryption Key tab failed; that tab shows it, the others `message`.
+    /// Error shown on the Encryption Key tab; other tabs use `message`.
     @Published var keyMessage = ""
-    /// What the server was last asked about and accepted; Done needs it to be the current values.
+    /// Last connection the server accepted; Done requires it to match the current values.
     @Published var accepted: Connection?
     struct Connection: Equatable { var repository, namespace, backupID: String, fingerprint: String? }
     var connection: Connection {
@@ -50,30 +50,31 @@ final class SettingsModel: ObservableObject {
         return Connection(repository: config.repository, namespace: config.namespace, backupID: config.backupID,
                           fingerprint: config.fingerprint)
     }
-    /// A certificate the client does not accept by itself, waiting for the owner's yes.
+    /// Untrusted server certificate awaiting the user's confirmation.
     @Published var unconfirmed: ServerCertificate.Info?
     private var confirmedFingerprint: String?
-    /// A key made in this window needs a recovery copy before setup can finish.
+    /// A key created here needs a recovery copy before setup can finish.
     @Published var keyIsNew = false
     @Published var recoveryExported = false
     @Published var recoveryConfirmed = false
-    /// A key file to import that is locked with a passphrase, while the passphrase is asked
-    /// for, and why the last try to unlock it failed. Only ever in memory.
+    /// Passphrase-protected key file being imported, plus the passphrase prompt state and last
+    /// unlock error. Memory only.
     @Published var lockedKey: Data?
     @Published var passphrase = ""
     @Published var unlockError = ""
 
+    /// The app's own saved (sealed) config, which `config` builds on. It's the only source for
+    /// settings the window doesn't show (e.g. sample-check count, running without a snapshot).
+    /// Nil if another process wrote config.json, so Done never seals values the user didn't see.
     private var stored: Config?
-    /// The stored settings are not the ones this app saved: another program wrote config.json.
+    /// config.json was written by another process, not this app.
     @Published private(set) var changedOutside = false
 
-    /// Whether the server takes `name` for a Mac's backups: the letters a to z, digits, `.`, `_`
-    /// and `-`, the first neither `.` nor `-`.
+    /// Valid backup ID: a–z, digits, `.`, `_`, `-`; must not start with `.` or `-`.
     static func isBackupID(_ name: String) -> Bool { Client.isSnapshot("host/\(name)/2026-01-01T00:00:00Z") }
 
-    /// What a first setup calls this Mac's backups: the Mac's name in lower case with dashes for
-    /// spaces. Where the server would not take that, it is the words of the name with dashes
-    /// between them, so “Felix’s MacBook Pro” is `felixs-macbook-pro`.
+    /// Default backup ID: the Mac's name, lowercased, spaces as dashes. If that's invalid, the
+    /// name's ASCII words joined by dashes: “Felix’s MacBook Pro” becomes `felixs-macbook-pro`.
     static var defaultBackupID: String {
         let name = (Host.current().localizedName ?? "").lowercased()
         let plain = name.replacingOccurrences(of: " ", with: "-")
@@ -103,7 +104,6 @@ final class SettingsModel: ObservableObject {
 
     func load() async {
         if let config = try? Config.load() {
-            stored = config
             repository = config.repository
             namespace = config.namespace
             backupID = config.backupID
@@ -111,17 +111,18 @@ final class SettingsModel: ObservableObject {
             rules = config.excludes
             intervalMinutes = config.interval
             macSettings = config.macSettingsOn
-            // Settings that another program wrote are shown, to be looked at, and count for
-            // nothing: not the certificate they vouch for, and not as accepted by the server.
+            // A config written by another process is shown for review but trusted for nothing:
+            // not its fingerprint, not as server-accepted, and hidden settings start at defaults.
             changedOutside = !Seal.holds(config)
-            confirmedFingerprint = changedOutside ? nil : config.fingerprint
+            stored = changedOutside ? nil : config
+            confirmedFingerprint = stored?.fingerprint
         } else {
-            // A first setup starts with the whole home folder; the list below is for thinning it out.
+            // First setup backs up the whole home folder; the user trims it from there.
             sources = [NSHomeDirectory()]
         }
         expanded = Set(sources)
         #if DEBUG
-        // For pictures of the window during development, see `Render`: other folders, opened rows, a tab.
+        // Screenshot overrides (see `Render`): folders, expanded rows, initial tab.
         if let override = ProcessInfo.processInfo.environment["PBS_MACKUP_RENDER_SOURCES"] {
             sources = override.components(separatedBy: ":")
             expanded = Set(sources)
@@ -138,7 +139,7 @@ final class SettingsModel: ObservableObject {
         }
         #endif
         await refreshStatus()
-        // What is stored went through the server check before it was saved; see `testConnection`.
+        // A stored config already passed the server check (see `testConnection`).
         if stored != nil, status?.token == true, !changedOutside { accepted = connection }
         if changedOutside {
             tab = .server
@@ -146,7 +147,7 @@ final class SettingsModel: ObservableObject {
         }
         for source in sources {
             if let known = FolderSizes.load(for: source) { measured[source] = known }
-            // Sizes drift; a day-old measurement is still good enough to open with.
+            // Re-measure if older than a day.
             if measured[source].map({ $0.measured < Date().addingTimeInterval(-86400) }) ?? true { measure(source) }
         }
     }
@@ -160,7 +161,7 @@ final class SettingsModel: ObservableObject {
         if macSettings { await checkLoginItems() }
     }
 
-    /// Only while Mac Settings is on: asking launches System Events.
+    /// Only call while Mac Settings is on: checking launches System Events.
     func checkLoginItems() async {
         #if DEBUG
         if Render.active { return }
@@ -168,8 +169,8 @@ final class SettingsModel: ObservableObject {
         loginItems = await Task.detached { LoginItems.permission(ask: false) }.value
     }
 
-    /// Asks the owner, once, to let the app control System Events. The grant also covers the
-    /// run tool, which only ever checks it.
+    /// Prompts once for permission to control System Events. The grant also covers the run
+    /// tool, which only checks it.
     func allowLoginItems() async {
         loginItems = await Task.detached { LoginItems.permission(ask: true) }.value
     }
@@ -192,12 +193,12 @@ final class SettingsModel: ObservableObject {
         self.suggestions = suggestions.sorted { $0.bytes > $1.bytes }
     }
 
-    /// Leaves an item out, or takes it back in when a rule of its own left it out.
+    /// Excludes an item, or re-includes it if its own rule excluded it.
     func toggle(_ item: LeaveOut.Item) {
         switch item.state {
         case .included, .partly:
             let rule = LeaveOut.rule(forPath: item.relative)
-            // Rules for single items below it have nothing left to do.
+            // Drop path rules below it; they're now redundant.
             rules = rules.filter { LeaveOut.path(of: $0).map { !$0.hasPrefix(item.relative + "/") } ?? true } + [rule]
         case .leftOut(let rule, own: true):
             rules.removeAll { $0 == rule }
@@ -211,7 +212,7 @@ final class SettingsModel: ObservableObject {
         if !rule.isEmpty, !rules.contains(rule) { rules.append(rule) }
     }
 
-    /// Leaves out items picked in an open panel; they have to be inside a backed-up folder.
+    /// Excludes items picked in an open panel; they must be inside a backed-up folder.
     func leaveOutChosen() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -236,8 +237,7 @@ final class SettingsModel: ObservableObject {
         measured[source] = nil
     }
 
-    /// Runs an action and puts why it failed in `message`, or for an action on the key in
-    /// `keyMessage`, which is cleared first.
+    /// Runs `body`, putting any error in `message`, or in `keyMessage` (cleared first) if `onKey`.
     private func work(onKey: Bool = false, _ body: () async throws -> Void) async {
         busy = true
         defer { busy = false }
@@ -247,9 +247,8 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    /// Checks the certificate, then lets the server judge repository, namespace and token. The
-    /// run tool stores the token and the configuration once the server accepted them, and
-    /// nothing when it did not.
+    /// Checks the certificate, then has the server validate repository, namespace and token.
+    /// The run tool stores token and config only if the server accepts them.
     func testConnection() async {
         accepted = nil
         message = ""
@@ -264,11 +263,11 @@ final class SettingsModel: ObservableObject {
                 throw Failure(description: "The server \(server.host) is not reachable.")
             }
             if !certificate.trusted && certificate.fingerprint != confirmedFingerprint {
-                unconfirmed = certificate      // the alert calls back with the answer
+                unconfirmed = certificate      // shows the alert; confirming retries
                 return
             }
             if certificate.trusted { confirmedFingerprint = nil }
-            // As `pbs-mackup-run accept` takes it; `token` only when one was typed in.
+            // Input format of `pbs-mackup-run accept`; `token` only if one was entered.
             struct Candidate: Encodable { let config: Config, token: String? }
             let asked = connection, checked = config
             _ = try await RunTool.call(["accept"], input: JSONEncoder().encode(Candidate(config: checked, token: token.isEmpty ? nil : token)))
@@ -281,8 +280,7 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    /// The owner's yes to the certificate in the alert. It has to take the fingerprint before it
-    /// returns: the alert empties `unconfirmed` right after its button's action, ahead of any task.
+    /// Must run inside the alert button's action: the alert clears `unconfirmed` right after it.
     func confirmCertificate() {
         confirmedFingerprint = unconfirmed?.fingerprint
         unconfirmed = nil
@@ -301,11 +299,11 @@ final class SettingsModel: ObservableObject {
 
     func add(source: String) { add(sources: [source]) }
 
-    /// Adds folders to back up, and says of each one a run could not back up why it was not added.
+    /// Adds folders to back up; reports why any that a run couldn't back up were rejected.
     private func add(sources added: [String]) {
         var objections: [String] = []
         for source in added {
-            // One at a time: two folders picked together can be in each other's way.
+            // Check against `sources` one at a time: two picked folders may conflict (e.g. nested).
             if let objection = Config.objection(toAdding: source, to: sources) { objections.append(objection); continue }
             sources.append(source)
             expanded.insert(source)
@@ -315,8 +313,8 @@ final class SettingsModel: ObservableObject {
         message = objections.joined(separator: " ")
     }
 
-    /// Measures a folder and what is in it. The run tool does it: with Full Disk Access it
-    /// can read every folder, which the app itself cannot.
+    /// Measures a folder via the run tool, which has Full Disk Access and can read every folder;
+    /// the app can't.
     func measure(_ source: String) {
         guard !measuring.contains(source) else { return }
         #if DEBUG
@@ -334,7 +332,7 @@ final class SettingsModel: ObservableObject {
 
     @Published var confirmingReplacement = false
 
-    /// `replacing` an existing key: earlier backups then need the old key's recovery copy.
+    /// With `replacing`, earlier backups then need the old key's recovery copy.
     func createKey(replacing: Bool = false) async {
         await work(onKey: true) {
             _ = try await RunTool.call(["create-key"] + (replacing ? ["--replace"] : []))
@@ -350,7 +348,7 @@ final class SettingsModel: ObservableObject {
         panel.message = "Choose the recovery copy of your encryption key."
         guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
         if KeyStore.isLocked(data) {
-            lockedKey = data        // the sheet asks for the passphrase
+            lockedKey = data        // shows the passphrase sheet
             passphrase = ""
             unlockError = ""
             return
@@ -362,13 +360,13 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    /// Has the run tool take the passphrase off the key file and store the key without it.
+    /// Has the run tool decrypt the key file and store the key without a passphrase.
     func unlockKey() async {
         guard let key = lockedKey, !passphrase.isEmpty else { return }
         busy = true
         defer { busy = false }
         do {
-            // As `pbs-mackup-run unlock-key` takes it.
+            // Input format of `pbs-mackup-run unlock-key`.
             struct Locked: Encodable { let key: String, passphrase: String }
             let input = try JSONEncoder().encode(Locked(key: String(decoding: key, as: UTF8.self), passphrase: passphrase))
             _ = try await RunTool.call(["unlock-key"], input: input)
@@ -449,7 +447,7 @@ struct SettingsView: View {
         }
         .task { await model.load() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await model.refreshStatus() }      // coming back from System Settings
+            Task { await model.refreshStatus() }      // back from System Settings
         }
     }
 
@@ -536,8 +534,8 @@ struct SettingsView: View {
                         Button("Save Recovery File…") { Task { await model.saveRecoveryFile() } }
                         Button("Print Paper Key…") { Task { await model.printPaperKey() } }
                         Spacer()
-                        // Also with a key in place: putting an earlier key back, say. The run tool
-                        // has the owner confirm before one key takes the place of another.
+                        // Offered even with a key present (e.g. to restore an earlier key). The
+                        // run tool asks for confirmation before replacing a key.
                         if !key.foreign { Button("Import Existing Key…") { Task { await model.importKey() } } }
                         Button("Replace Key…", role: .destructive) { model.confirmingReplacement = true }
                     }

@@ -58,22 +58,21 @@ public final class Runner {
             print("automatic backups are paused")
             return .done
         }
-        // launchd starts the tool every few minutes; it runs when a backup is due.
+        // launchd starts us every few minutes; only proceed when a backup is due.
         if trigger == .scheduled, !Runner.isDue(state, intervalMinutes: config.interval, now: start) {
             print("the next backup is not due yet")
             return .done
         }
 
-        // A configuration that did not come from the app could name another server or other
-        // folders, so it is not even asked whether its server is there. The run's record says
-        // so, and with it the menu.
+        // An unsealed config could point at another server or folders, so don't even probe its
+        // server. The failure goes into the run record, which the menu shows.
         guard Seal.holds(config) else {
             _ = finish(.failed, reason: Seal.configChanged, step: .setup, frozen: false, output: ClientOutput())
             return .notConfigured
         }
         if let reason = skipReason() {
-            // A skipped run is tried again five minutes later. As long as the reason stays the
-            // same, the first record stands for all of them and the state file is left alone.
+            // Skipped runs retry every five minutes. While the reason is unchanged, keep the
+            // first record and don't rewrite the state file.
             if trigger == .scheduled, state.last?.outcome == .skipped, state.last?.reason == reason {
                 print("skipped: \(reason)")
                 return .done
@@ -94,11 +93,11 @@ public final class Runner {
             options: [.idleSystemSleepDisabled, .background], reason: "Backup to Proxmox Backup Server")
         defer { ProcessInfo.processInfo.endActivity(activity) }
 
-        // Where the change log is now, before the snapshot: whatever is in the snapshot and
-        // not in the log up to here will be in the log after it, for the next run to find.
+        // Take the change log position before the snapshot, so anything not yet logged at this
+        // point is logged after it and picked up by the next run.
         let position = config.sources.first.flatMap { ChangeLog.position(of: realPath($0)) }
 
-        // Frozen view: snapshot, note its date, then mount.
+        // Snapshot, record its date (for cleanup), then mount.
         var root = ""
         var frozen = false
         do {
@@ -136,12 +135,11 @@ public final class Runner {
         if isCancelled {
             return finish(.cancelled, reason: nil, step: nil, frozen: frozen, output: output)
         }
-        // A run whose client fails keeps the earlier basis; the client checks that the backup
-        // it builds on is that one.
+        // On failure keep the previous change base; the client verifies it builds on that backup.
         guard status == 0 else {
             var reason = output.result.error ?? "The client exited with status \(status)."
-            // The client stops at a file that changes while it reads it, which only happens
-            // where there is no frozen snapshot to read from.
+            // The client aborts on a file that changes mid-read, which only happens without a
+            // frozen snapshot.
             if !frozen, reason.contains("while being archived") || reason.contains("changed during capture") {
                 reason += " The folders were read as they are, where a file can change while it is read. "
                     + "With Full Disk Access a backup reads from a frozen snapshot instead."
@@ -155,22 +153,19 @@ public final class Runner {
         state.running?.progress = Progress(step: .cleaningUp, updated: Date())
         save()
         guard check.mismatches.isEmpty else {
-            // A backup that does not read back as it went in is nothing to take folders over
-            // from: the next run reads everything.
+            // Don't build on a backup that failed verification: next run reads everything.
             state.changeBase = nil
             let named = check.mismatches.prefix(5).joined(separator: "; ") + (check.mismatches.count > 5 ? "; …" : "")
             return finish(.failed, reason: "\(check.mismatches.count) of \(check.checked) files restored as a check differ from what was backed up: \(named)",
                           step: .verify, frozen: frozen, output: output, check: check)
         }
-        // The position belongs to the snapshot this run read from, so it is only a basis
-        // together with the backup made from it, and only now that this backup has passed its
-        // check. Without a position the earlier basis goes as well: it is not the newest
-        // backup any more.
+        // The position matches this run's snapshot, so it's only a valid base paired with this
+        // backup, and only once the check passed. With no position, drop the old base too: it's
+        // no longer the newest backup.
         state.changeBase = position.flatMap { position in
             output.snapshot.map { ChangeBase(position: position, snapshot: $0, settings: settings) }
         }
-        // A run that read everything, because there was no list of changes or the client set
-        // it aside, is the full read the next ones count from.
+        // Reading everything (no change list, or the client ignored it) counts as a full read.
         if plan.base == nil || output.result.changeList?.hasPrefix("ignored") == true {
             state.lastFullRead = start
         }
@@ -181,9 +176,8 @@ public final class Runner {
     private func checkSample(client: Client, snapshot: String?, root: String) -> (checked: Int, mismatches: [String]) {
         let count = config.sampleFiles ?? 20
         guard let snapshot, count > 0, !config.sources.isEmpty else { return (0, []) }
-        // The restored files are readable copies of what the backup keeps encrypted, and they
-        // can be anything in the home folder: they go where other programs are kept out, into
-        // a folder that is removed later should this run not get to it (`Scratch`).
+        // Restored files are plaintext copies of arbitrary home files, so restore into a
+        // private folder that gets cleaned up later if this run doesn't (`Scratch`).
         let scratch: Scratch
         do { scratch = try Scratch(.check) } catch { return (0, ["nothing could be restored: \(error)"]) }
         let staging = scratch.folder
@@ -191,7 +185,7 @@ public final class Runner {
         var checked = 0
         var mismatches: [String] = []
         let share = max(1, count / config.sources.count)
-        // The picker leaves out what the owner's rules leave out, as far as it can judge them.
+        // The picker skips excluded files, but only for exclude patterns it can evaluate.
         let judged = config.excludes.allSatisfy(SampleCheck.canJudge)
         for source in config.sources {
             let path = realPath(source)
@@ -200,7 +194,7 @@ public final class Runner {
                                              excludes: config.excludes) {
                 if isCancelled { return (checked, mismatches) }
                 let original = folder.appendingPathComponent(relative)
-                // Reading the live folders: a file changed since the run began proves nothing.
+                // Live folders: a file modified since the run started can't be compared.
                 if root.isEmpty, let modified = try? original.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                    modified >= start { continue }
                 let target = staging.appendingPathComponent("\(checked)")
@@ -209,8 +203,8 @@ public final class Runner {
                         _ = try client.capture(["catalog", "extract", snapshot, Config.archiveName(for: path), Client.pathArgument(item), into.path])
                     }
                 } catch {
-                    // A picked file is only rightly absent from the snapshot where the picker
-                    // could not tell; anywhere else the backup has lost it.
+                    // A missing file is only OK if the picker couldn't judge the excludes or
+                    // `mayBeAbsent` allows it; otherwise the backup lost it.
                     if Client.isMissingPath(error),
                        !judged || SampleCheck.mayBeAbsent(relative, in: folder, liveSince: root.isEmpty ? start : nil) { continue }
                     checked += 1
@@ -230,23 +224,22 @@ public final class Runner {
 
     // MARK: - Changes
 
-    /// How this run found what to read, for its record.
+    /// How this run chose what to read, for the run record.
     private var changes: String?
 
     static func isDue(_ state: State, intervalMinutes: Int, now: Date) -> Bool {
-        // Half a minute of slack: launchd's timer is not exact.
+        // 30 s slack: launchd's timer isn't exact.
         now.timeIntervalSince(state.nextRun(intervalMinutes: intervalMinutes)) >= -30
     }
 
-    /// The change log is advisory, so a run reads everything once the last full read is more
-    /// than seven days old. Returns why, or nil when it is not due.
+    /// The change log is advisory, so force a full read every 7 days. Returns the reason, or nil.
     static func fullReadOverdue(_ state: State, now: Date) -> String? {
         guard let last = state.lastFullRead else { return "no full read on record" }
         return now.timeIntervalSince(last) > 7 * 24 * 3600 ? "the last full read is more than seven days old" : nil
     }
 
-    /// What decides the content of a backup besides the files: when any of it changes,
-    /// folders taken over from the previous backup could be wrong.
+    /// Digest of everything besides file contents that affects a backup (sources, excludes,
+    /// client binary). If it changes, folders reused from the previous backup could be wrong.
     private func settingsDigest(client: Client) -> String {
         let attributes = try? FileManager.default.attributesOfItem(atPath: client.executable.path)
         let parts = config.sources.map(realPath) + ["--"] + Config.defaultExcludes + config.excludes
@@ -254,9 +247,8 @@ public final class Runner {
         return SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8)).hex()
     }
 
-    /// Asks the change log which folders changed since the last successful run and writes
-    /// them where the client reads them. `base` is the backup time the list is relative to;
-    /// nil means: read everything, and `note` says why.
+    /// Writes the folders changed since the last good run for the client to read. `base` is
+    /// the backup time the list is relative to; nil means read everything, with `note` saying why.
     private func changedFolders(root: String, settings: String) -> (base: String?, note: String) {
         if readEverything { return (nil, "everything read: asked to") }
         guard let base = state.changeBase else { return (nil, "everything read: no earlier backup to build on") }
@@ -281,7 +273,6 @@ public final class Runner {
 
     // MARK: - Steps
 
-    /// A reason not to run at all, or nil.
     private func skipReason() -> String? {
         guard let server = config.server else { return nil }
         if !Reachability.canConnect(host: server.host, port: server.port, timeout: 5) {
@@ -291,16 +282,15 @@ public final class Runner {
                                   lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
 
-    /// A scheduled run waits when the Mac runs on battery below 20 % or in Low Power Mode; a run
-    /// started by hand never does. The reason does not name the charge: it has to stay the same
-    /// from one try to the next, see `run`.
+    /// Scheduled runs skip on battery below 20 % or in Low Power Mode; manual runs never do.
+    /// The reason omits the exact charge so it stays identical across retries (see `run`).
     static func batterySkip(trigger: Trigger, battery: (percent: Int, onAC: Bool)?, lowPowerMode: Bool) -> String? {
         guard trigger == .scheduled, let battery, !battery.onAC, battery.percent < 20 || lowPowerMode else { return nil }
         return battery.percent < 20 ? "On battery below 20 %." : "On battery in Low Power Mode."
     }
 
-    /// Records the settings that live outside the backed-up folders where the client picks them
-    /// up. Returns nil when the file can't be written: the backup goes on without it.
+    /// Writes the manifest of settings outside the backed-up folders for the client to upload.
+    /// Returns nil on failure; the backup continues without it.
     private func writeSettingsManifest() -> URL? {
         let manifest = SettingsManifest.capture()
         log("login items: " + (manifest.loginItems.reason ?? "\(manifest.loginItems.items.count) recorded"))
@@ -315,9 +305,8 @@ public final class Runner {
         }
     }
 
-    /// The client's arguments for a backup. While Mac Settings (beta) is on, the settings manifest
-    /// goes up as `settings.conf`, a blob of its own encrypted like the archives, which
-    /// `Client.archives(in:)` leaves out.
+    /// With Mac Settings (beta) on, the manifest is uploaded as a separate encrypted blob
+    /// (`settings.conf`), which `Client.archives(in:)` skips.
     static func backupArguments(config: Config, root: String, changed base: String?, manifest: URL?) -> [String] {
         var arguments = ["backup"]
         for source in config.sources {
@@ -327,7 +316,7 @@ public final class Runner {
         if config.macSettingsOn, let manifest { arguments.append("\(Client.settingsBlob):\(manifest.path)") }
         arguments += ["--backup-id", config.backupID, "--change-detection-mode=metadata", "--crypt-mode", "encrypt",
                       "--progress-json", "true", "--skip-placeholders", "true", "--skip-tm-excluded", "true"]
-        // In one piece with its option: on its own, a pattern that begins with a dash is read as an option.
+        // Use `--exclude=`: a separate pattern starting with `-` would be parsed as an option.
         for pattern in Config.defaultExcludes + config.excludes { arguments.append("--exclude=\(pattern)") }
         if let base { arguments += ["--changed-dirs", Paths.changedFolders.path, "--changed-dirs-base", base] }
         return arguments
@@ -352,19 +341,19 @@ public final class Runner {
         var ended = false
         while !ended {
             let chunk = child.output.availableData
-            // The end of the output also ends its last line, which may lack the newline.
+            // EOF terminates the last line, which may lack a newline.
             ended = chunk.isEmpty
             pending.append(ended && !pending.isEmpty ? Data([0x0A]) : chunk)
             while let newline = pending.firstIndex(of: 0x0A) {
                 let line = String(decoding: pending[pending.startIndex..<newline], as: UTF8.self)
                 pending.removeSubrange(pending.startIndex...newline)
-                // Progress records arrive every second and go to the state file, not the log.
+                // Progress records arrive every second; they go to the state file, not the log.
                 guard output.read(line) else { log(line); continue }
                 if let progress = output.progress {
                     let bytes = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
                     let seconds = Int(progress.elapsed)
                     let expected = state.lastSuccess?.result.bytesProcessed
-                    // What went over the network; an older client only says how much data that was.
+                    // Bytes on the wire; older clients only report bytes uploaded.
                     let speed = upload.add(bytes: progress.bytesSent ?? progress.bytesUploaded, at: progress.elapsed)
                     state.running?.progress = Progress(
                         step: .backingUp, processed: bytes(progress.bytesProcessed), uploaded: bytes(progress.bytesUploaded),
@@ -381,12 +370,12 @@ public final class Runner {
         return status
     }
 
-    /// Stops the client of an earlier run whose run tool died: it would keep the backup group
-    /// locked on the server and the snapshot mounted.
+    /// Kills a client left behind by a run tool that died; it would keep the backup group locked
+    /// on the server and the snapshot mounted.
     private func stopOrphanedClient() {
         guard let stale = state.running else { return }
-        // Only if that process id still is that client: ids are reused. The client began before
-        // its run last wrote its progress.
+        // Pids are reused, so check it's still that client: it must have started before its run
+        // last wrote progress.
         if let pid = stale.clientPID, pid != getpid(),
            Running.isProcess(pid, program: "proxmox-backup-client", startedBy: stale.progress.updated.addingTimeInterval(1)) {
             kill(pid, SIGTERM)
@@ -397,13 +386,11 @@ public final class Runner {
         save()
     }
 
-    /// Unmounts and deletes the snapshot this or an interrupted earlier run created, and
-    /// removes the folders that a command left which was stopped before it removed its own.
+    /// Unmounts and deletes our snapshot (this run's or an interrupted one's) and removes
+    /// scratch folders left by commands that were killed.
     private func removeLeftovers() {
         Scratch.removeLeftovers()
         LocalSnapshot.unmount(Paths.mount)
-        // Versions up to 0.5.0 kept names of the owner's files in the cache, which have their place with the mount now.
-        Paths.removeNamesFromCache()
         if let date = state.localSnapshot {
             LocalSnapshot.delete(date)
             state.localSnapshot = nil
@@ -413,7 +400,7 @@ public final class Runner {
 
     private func finish(_ outcome: Outcome, reason: String?, step: Step?, frozen: Bool, output: ClientOutput,
                         check: (checked: Int, mismatches: [String])? = nil) -> Exit {
-        // A run that fails its check still wrote a snapshot; the record says which.
+        // A run that fails verification still created a snapshot; record it.
         let record = RunRecord(start: start, end: Date(), trigger: trigger, outcome: outcome, reason: reason, step: step,
                                snapshot: outcome == .success || step == .verify ? output.snapshot : nil, frozen: frozen,
                                result: output.result, checkedFiles: check?.checked,
@@ -435,12 +422,30 @@ public final class Runner {
     }
 
     private func openLog() {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd'T'HHmmss"
-        let url = Paths.logs.appendingPathComponent("\(formatter.string(from: start)).log")
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        logHandle = try? FileHandle(forWritingTo: url)
+        guard let (url, handle) = Runner.createLog(in: Paths.logs, startedAt: start) else { return }
+        logHandle = handle
         logURL = url
+    }
+
+    /// Creates and opens a new mode-0600 log file. Logs contain file names, so we never open an
+    /// existing file or follow a symlink (file or folder): a planted link could expose the log
+    /// or make us overwrite an arbitrary file. Same-second logs get a numeric suffix.
+    static func createLog(in folder: URL, startedAt start: Date) -> (URL, FileHandle)? {
+        try? Paths.createLogs(folder)
+        let directory = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { return nil }
+        defer { close(directory) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd'T'HHmmss"
+        let stem = formatter.string(from: start)
+        for number in 1...20 {
+            let name = number == 1 ? "\(stem).log" : "\(stem)-\(number).log"
+            let file = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if file >= 0 { return (folder.appendingPathComponent(name), FileHandle(fileDescriptor: file, closeOnDealloc: true)) }
+            guard errno == EEXIST else { return nil }
+        }
+        return nil
     }
 
     private func log(_ line: String) {

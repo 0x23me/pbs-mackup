@@ -3,37 +3,33 @@ import Foundation
 import os
 import Security
 
-/// What the app asks the restore daemon. The daemon is the run tool as root, registered with
-/// `SMAppService.daemon` only while the owner restores this Mac from a backup. It takes
-/// messages only from the app, which macOS checks by the code signature, and each message that
-/// reads the backups or changes something carries the app's authorization for
-/// `Identity.restoreRight`, which an administrator gave by authenticating. Token, key and
-/// passphrase only ever travel in these messages and from the daemon to the client on
-/// descriptors; nothing of them is written down. The daemon keeps them in its memory until the
-/// restore is finished, for the app to store again after the swap (`secrets`).
+/// XPC interface of the restore daemon: the run tool as root, registered with
+/// `SMAppService.daemon` only while a home folder is being restored.
+/// - Accepts connections only from the app, checked by code signature.
+/// - Every message that reads backups or changes anything carries an authorization for
+///   `Identity.restoreRight`, granted by an admin.
+/// - Token, key and passphrase only travel in these messages and on fds to the client; they are
+///   never written to disk. The daemon holds them in memory until Finish, so the app can store
+///   them again after the swap (`secrets`).
 @objc public protocol RestoreProtocol {
-    /// The snapshots that hold the home folder of the user who asks, newest first, as
-    /// `RestoreChoices` in JSON. `request` is a `RestoreRequest` in JSON, without a snapshot.
+    /// Snapshots holding the caller's home folder, newest first, as `RestoreChoices` JSON.
+    /// `request` is a `RestoreRequest` JSON without a snapshot.
     func snapshots(_ request: Data, authorization: Data, reply: @escaping (Data?, String?) -> Void)
-    /// Starts restoring the home folder of the user who asks from the request's snapshot. It
-    /// takes the place of the home folder once that user has logged out. Answers with an error
-    /// as a sentence, or nil once the restore has begun.
+    /// Starts restoring the caller's home folder; it is swapped in once the user logs out.
+    /// Replies with an error message, or nil once the restore has begun.
     func start(_ request: Data, authorization: Data, reply: @escaping (String?) -> Void)
-    /// The `RestoreState` in JSON, or nil when no restore is under way or done.
+    /// `RestoreState` JSON, or nil when there is no restore.
     func status(reply: @escaping (Data?) -> Void)
-    /// Ends the restore, and with it what the daemon keeps: its state and the right in the
-    /// authorization database. Before the swap that gives the restore up and removes what was
-    /// restored. After it only the user whose home folder it is can ask: their app has
-    /// deleted what is in the folder that was set aside (`HomeRestore.emptyAside`), as them,
-    /// and the daemon removes the folder when that left it empty. Answers with an error as a
-    /// sentence, or nil.
+    /// Ends the restore: clears the daemon's state and removes the authorization right.
+    /// Before the swap this discards the restored folder. After it, only the home folder's user
+    /// may call it: their app has already emptied the aside folder as them
+    /// (`HomeRestore.emptyAside`), and the daemon removes it if empty. Replies with an error or
+    /// nil.
     func finish(authorization: Data, reply: @escaping (String?) -> Void)
-    /// The token, the key and its passphrase the restore was started with, as `RestoreSecrets`
-    /// in JSON, for the app to store again once the restored home folder is in place: the
-    /// Keychain they were in is part of the home folder that was set aside. Only to the user
-    /// whose home folder it is, and only between the swap and Finish. No administrator is
-    /// asked: the daemon gives the app back what the app sent it. Answers with an error as a
-    /// sentence when there is nothing to give, after a restart say.
+    /// The token, key and passphrase the restore started with, as `RestoreSecrets` JSON, so the
+    /// app can store them again: the old keychain is in the aside folder. Only for the home
+    /// folder's user, only between the swap and Finish. No admin prompt, since the daemon only
+    /// returns what the app sent. Fails when nothing is held, e.g. after a reboot.
     func secrets(reply: @escaping (Data?, String?) -> Void)
 }
 
@@ -42,9 +38,9 @@ public struct RestoreRequest: Codable {
     public var namespace: String
     public var fingerprint: String?
     public var token: String
-    /// The key file, as the recovery copy has it.
+    /// The key file, as in the recovery copy.
     public var key: Data
-    /// For a key file that is locked with one.
+    /// Only for a passphrase-protected key file.
     public var passphrase: String?
     public var snapshot: String?
 
@@ -63,12 +59,11 @@ public struct RestoreRequest: Codable {
     var secrets: RestoreSecrets { RestoreSecrets(token: token, key: key, passphrase: passphrase) }
 }
 
-/// What the owner entered to restore the home folder, for storing again on the Mac after the
-/// swap: the Keychain the token and the key were in stays with the home folder that was set
-/// aside, and the restored one has none that this Mac can open.
+/// Secrets entered for the restore, to store again after the swap: the old keychain stays in
+/// the aside folder, and the restored one's keychain can't be opened on this Mac.
 public struct RestoreSecrets: Codable, Equatable {
     public var token: String
-    /// The key file, as the recovery copy has it.
+    /// The key file, as in the recovery copy.
     public var key: Data
     public var passphrase: String?
 
@@ -76,11 +71,11 @@ public struct RestoreSecrets: Codable, Equatable {
         self.token = token; self.key = key; self.passphrase = passphrase
     }
 
-    /// The run tool's commands, each with what it reads in the place of standard input, that
-    /// store these: the token always, since the restore has just worked with it, and the key
-    /// where the Keychain has none, or one the app did not put there (`foreign`), which the run
-    /// tool has the owner confirm. A key the app put there stays: it is the one the restored
-    /// backups were made with. A locked key file goes to `unlock-key` with its passphrase.
+    /// Run tool commands (argv, stdin) that store these.
+    /// - The token always: the restore just proved it works.
+    /// - The key only if the keychain has none, or a `foreign` one (the run tool asks the user
+    ///   to confirm). A key the app stored stays: the restored backups were made with it.
+    /// - A locked key file goes to `unlock-key` with its passphrase.
     public func storing(over stored: KeyStore.Status) throws -> [(arguments: [String], input: Data)] {
         var steps = [(arguments: ["set-token"], input: Data(token.utf8))]
         guard !stored.present || stored.foreign else { return steps }
@@ -93,19 +88,18 @@ public struct RestoreSecrets: Codable, Equatable {
 }
 
 public struct RestoreChoices: Codable {
-    /// The archive that holds the home folder, `<name>.pxar`.
+    /// `<name>.pxar`
     public let archive: String
     public let snapshots: [Client.Snapshot]
 }
 
 public struct RestoreState: Codable, Equatable, Sendable {
     public enum Phase: String, Codable, Sendable {
-        /// The client restores the archive, in a folder only root can enter.
+        /// Client is restoring into the root-only staging folder.
         case restoring
-        /// The restored folder is complete and takes the place of the home folder once its
-        /// owner has logged out.
+        /// Restore complete; swapped in once the user logs out.
         case waitingForLogout
-        /// The restored folder is the home folder; the one before is set aside.
+        /// Swapped in; the previous home folder is set aside.
         case done
         case failed
     }
@@ -116,7 +110,7 @@ public struct RestoreState: Codable, Equatable, Sendable {
     public var home: String
     public var snapshot: String
     public var archive: String
-    /// From 0 to 1, while restoring.
+    /// 0...1, while restoring.
     public var progress: Double?
     public var message: String?
     public var notes: [String] = []
@@ -132,7 +126,7 @@ public struct RestoreState: Codable, Equatable, Sendable {
 }
 
 public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProtocol, @unchecked Sendable {
-    /// Where the daemon keeps the state of a restore, so that it outlasts a restart. No secret is in it.
+    /// Persists the restore state across reboots. Holds no secrets.
     static var stateFile: URL {
         URL(fileURLWithPath: "/Library/Application Support").appendingPathComponent(Identity.bundleID)
             .appendingPathComponent("restore.json")
@@ -141,11 +135,10 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
     private let log = Logger(subsystem: Identity.bundleID, category: "restore")
     private let lock = NSLock()
     private var current: RestoreState?
-    /// What the restore was started with, until it is finished or fails. Only ever in memory:
-    /// after a restart the owner enters them again.
+    /// Held until Finish or failure. Memory only: after a reboot the user enters them again.
     private var secrets: RestoreSecrets?
 
-    /// What launchd starts for `Identity.restoreLabel`: answers the app until launchd stops it.
+    /// Entry point launchd runs for `Identity.restoreLabel`.
     public static func serve() -> Never {
         defineRight()
         let service = RestoreService()
@@ -157,11 +150,11 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        // Root takes messages from its own developer's app only: a build that nobody signed
-        // has no developer to ask for, so it takes none.
+        // Only accept the app signed by our own team. An unsigned build has no team to check
+        // against, so it accepts nothing.
         guard case .team = Signature.own, HelperConnection.restrict(connection, to: Identity.bundleID) else { return false }
-        // Finish takes the right away again. Should the daemon still be here after, the right
-        // is back before the app asks an administrator for it.
+        // Finish removes the right. If the daemon is still running afterwards, put our rule
+        // back before the app asks an admin, rather than one someone added in the meantime.
         RestoreService.defineRight()
         connection.exportedInterface = NSXPCInterface(with: RestoreProtocol.self)
         connection.exportedObject = self
@@ -211,7 +204,7 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
                     try HomeRestore.restore(client, snapshot: snapshot.name, archive: archive, into: state.places) { output in
                         if let progress = RestoreService.progress(in: output) { update { $0.progress = progress } }
                     }
-                    state.notes = HomeRestore.adapt(state.places.restored, to: account)
+                    state.notes = try HomeRestore.adapt(state.places.restored, to: account)
                     update { $0.phase = .waitingForLogout; $0.progress = 1; $0.notes = state.notes }
                     waitForLogout()
                 } catch {
@@ -238,13 +231,12 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
                 case .restoring:
                     throw Failure(description: "The restore is still running.")
                 case .waitingForLogout, .failed:
-                    // In the folder only root can enter; nobody else had a hand in it.
+                    // Still in the root-only staging folder, so safe for root to delete.
                     if let current { HomeRestore.discard(current.places) }
                 case .done:
                     guard let state = current else { break }
-                    // The folder set aside is its owner's, who can reach it: root deletes
-                    // nothing in it. Their app has, as them, and only an empty folder goes.
-                    // From another account nobody did, and the restore stays the owner's to end.
+                    // The user can modify the aside folder, so root deletes nothing in it. Their
+                    // app empties it as them; root only rmdirs it. Hence only that user may finish.
                     guard asking == state.uid else {
                         throw Failure(description: "This restore is \(state.user)'s. \(state.user) finishes it from their own account, "
                             + "where the home folder that was set aside is deleted as them.")
@@ -271,8 +263,7 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
         }
     }
 
-    /// The secrets of the restore in `state` for the app of the user `asking`: only once the
-    /// restored folder is their home folder, and only to them.
+    /// Returns the secrets only after the swap, and only to the restored home folder's user.
     static func handOver(_ secrets: RestoreSecrets?, of state: RestoreState?, to asking: uid_t?) throws -> RestoreSecrets {
         guard let state, state.phase == .done else { throw Failure(description: "No restored home folder is in place.") }
         guard asking == state.uid else { throw Failure(description: "This restore is \(state.user)'s.") }
@@ -284,9 +275,8 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
 
     // MARK: - The swap
 
-    /// Waits until the owner of the restored folder has logged out, ends what macOS keeps running
-    /// for them, and lets the restored folder take the place of their home folder. A login in
-    /// between puts it off until the next logout.
+    /// Waits for the user to log out, kills their remaining processes, then swaps the restored
+    /// folder in. A login in between defers it to the next logout.
     private func waitForLogout() {
         while let state = lock.withLock({ current }), state.phase == .waitingForLogout {
             if !HomeRestore.isLoggedIn(state.user), HomeRestore.endBackgroundSession(uid: state.uid), !HomeRestore.isLoggedIn(state.user) {
@@ -304,8 +294,8 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
         }
     }
 
-    /// After a restart: a restore that was running is gone with the client and is cleared away;
-    /// one that waited for the logout waits again.
+    /// After a reboot: a restore that was running died with the client and is discarded; one
+    /// waiting for logout resumes waiting.
     private func resume() {
         guard let data = try? Data(contentsOf: RestoreService.stateFile),
               var state = try? JSONDecoder.iso8601.decode(RestoreState.self, from: data) else { return }
@@ -314,14 +304,8 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
             state.phase = .failed
             state.message = "The Mac restarted while the home folder was being restored. Start the restore again."
         } else if state.phase == .waitingForLogout, !exists(state.places.restored) {
-            // Up to 0.5.0 the restored folder lay next to the home folder, where its owner
-            // could change it all the while. Such a one is not put in place, nor removed by root.
-            let before = state.home + ".restored"
             state.phase = .failed
-            state.message = exists(URL(fileURLWithPath: before))
-                ? "This version does not finish a restore that an earlier one began. Have an administrator remove \(before) "
-                    + "(sudo rm -rf in Terminal), then start the restore again."
-                : "The restored folder is no longer there. Start the restore again."
+            state.message = "The restored folder is no longer there. Start the restore again."
         }
         lock.withLock { current = state; save() }
         if state.phase == .waitingForLogout { DispatchQueue.global().async { self.waitForLogout() } }
@@ -332,7 +316,6 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
             guard var state = current else { return }
             change(&state)
             current = state
-            // A restore that failed has nothing to hand over.
             if state.phase == .failed { secrets = nil }
             save()
         }
@@ -346,9 +329,8 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
         try? JSONEncoder.iso8601.encode(current).write(to: RestoreService.stateFile, options: .atomic)
     }
 
-    /// With the lock held: the restore is over, and nothing of it stays with the daemon or on
-    /// the Mac, which the app takes the daemon from next. The folder goes only when the state
-    /// was all that is in it.
+    /// With the lock held. Clears all restore state; the app unregisters the daemon next.
+    /// The state folder is removed only if empty.
     private func forget() {
         current = nil
         secrets = nil
@@ -359,7 +341,7 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
 
     // MARK: - Checks
 
-    /// The user whose app sent the message being answered.
+    /// The user who sent the current XPC message.
     private func caller() throws -> HomeRestore.Account {
         guard let connection = NSXPCConnection.current() else { throw Failure(description: "No one asked.") }
         let uid = connection.effectiveUserIdentifier
@@ -367,17 +349,17 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
         return try HomeRestore.account(String(cString: entry.pointee.pw_name))
     }
 
-    /// What has to hold before anything is restored: what `restore-home` asks for too, and
-    /// Full Disk Access, which there the swap finds missing.
+    /// `HomeRestore.preflight` plus a Full Disk Access check (`restore-home` only finds that
+    /// missing at the swap).
     static func preflight(_ state: RestoreState, size: Int64?) throws {
-        // Without Full Disk Access macOS does not let even root into a home folder, nor move it.
+        // Without Full Disk Access even root can't read or move a home folder.
         guard opendir(state.home + "/Documents").map({ closedir($0); return true }) ?? (errno == ENOENT) else {
             throw Failure(description: "PBS Mackup needs Full Disk Access to put a home folder in place. Turn it on in System Settings, then restore again.")
         }
         try HomeRestore.preflight(state.places, size: size)
     }
 
-    /// The last "progress 22% (...)" in what the client wrote.
+    /// Parses the last "progress 22% (...)" in the client's output.
     static func progress(in output: Data) -> Double? {
         let text = String(decoding: output, as: UTF8.self)
         guard let found = text.range(of: "progress ", options: .backwards) else { return nil }
@@ -388,56 +370,73 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
 
     // MARK: - Authorization
 
-    /// What `Identity.restoreRight` takes: an administrator authenticates, and that holds for
-    /// five minutes in the authorization the app made, long enough to go from finding the
-    /// backups to starting the restore. Not shared with other authorizations. macOS's own rule
-    /// `authenticate-admin` holds for no time at all, so the daemon, which may not ask, would
-    /// find it expired by the time the message arrives.
+    /// Rule for `Identity.restoreRight`: admin authentication, valid for 5 minutes in the app's
+    /// authorization (enough to go from listing backups to starting), not shared. The built-in
+    /// `authenticate-admin` has timeout 0, so it would already be expired when the daemon,
+    /// which can't prompt, checks it.
     static let rightDefinition: [String: Any] = [
         "class": "user", "group": "admin", "timeout": 300, "shared": false, "allow-root": false,
         "authenticate-user": true, "session-owner": false,
     ]
 
-    /// Puts `Identity.restoreRight` into the authorization database when it is not there, or
-    /// when it is the one a development build wrote, which pointed at `authenticate-admin`. An
-    /// administrator can change the rule with `security authorizationdb`, and theirs is kept.
-    static func defineRight() {
-        var stored: CFDictionary?
-        if AuthorizationRightGet(Identity.restoreRight, &stored) == errAuthorizationSuccess {
-            let rule = (stored as? [String: Any])?["rule"] as? [String]
-            guard rule == ["authenticate-admin"] else { return }
-        }
+    /// Writes `rightDefinition` to the authorization database unless the stored rule is exactly
+    /// that; returns whether it is now. Any process may add a missing right with any rule
+    /// (`config.add.` allows everyone), e.g. one that allows all without asking; only modifying
+    /// an existing right needs root or an admin. The right doesn't exist between restores, so
+    /// any rule found may have been planted, and the daemon trusts only its own.
+    @discardableResult
+    static func defineRight() -> Bool {
+        if let stored = storedRight(), isOwnDefinition(stored) { return true }
         var reference: AuthorizationRef?
-        guard AuthorizationCreate(nil, nil, [], &reference) == errAuthorizationSuccess, let reference else { return }
+        guard AuthorizationCreate(nil, nil, [], &reference) == errAuthorizationSuccess, let reference else { return false }
         defer { AuthorizationFree(reference, []) }
-        AuthorizationRightSet(reference, Identity.restoreRight, rightDefinition as CFDictionary,
-                              "PBS Mackup wants to restore your home folder from a backup." as CFString, nil, nil)
+        AuthorizationRightSet(reference, Identity.restoreRight, rightDefinition as CFDictionary, rightPrompt as CFString, nil, nil)
+        return storedRight().map(isOwnDefinition) ?? false
     }
 
-    /// Takes `Identity.restoreRight` out of the authorization database again, so that the app
-    /// leaves nothing there once it is uninstalled. A rule an administrator made of it is
-    /// theirs and stays.
+    static let rightPrompt = "PBS Mackup wants to restore your home folder from a backup."
+
+    /// Removes `Identity.restoreRight` so nothing is left behind after uninstall. Removes any
+    /// rule found; the daemon rewrites its own before checking the next message.
     static func removeRight() {
-        var stored: CFDictionary?
-        guard AuthorizationRightGet(Identity.restoreRight, &stored) == errAuthorizationSuccess,
-              let rule = stored as? [String: Any], isOwnDefinition(rule) else { return }
+        guard storedRight() != nil else { return }
         var reference: AuthorizationRef?
         guard AuthorizationCreate(nil, nil, [], &reference) == errAuthorizationSuccess, let reference else { return }
         defer { AuthorizationFree(reference, []) }
         AuthorizationRightRemove(reference, Identity.restoreRight)
     }
 
-    /// Whether a rule from the authorization database is `rightDefinition` as `defineRight`
-    /// wrote it. The database adds entries of its own, such as when the rule was made.
-    static func isOwnDefinition(_ stored: [String: Any]) -> Bool {
-        rightDefinition.allSatisfy { key, value in (stored[key] as? NSObject)?.isEqual(value) ?? false }
+    /// nil when the right doesn't exist.
+    private static func storedRight() -> [String: Any]? {
+        var stored: CFDictionary?
+        guard AuthorizationRightGet(Identity.restoreRight, &stored) == errAuthorizationSuccess else { return nil }
+        return stored as? [String: Any]
     }
 
-    /// Throws unless `external`, the external form of an authorization the app made, has the
-    /// right to restore a home folder. Nobody is asked here: the app asked when it made it.
-    /// What a message without the administrator's yes is answered with.
+    /// Keys the authorization database adds to a rule by itself. None of them grants access or
+    /// is shown in the prompt.
+    static let bookkeeping: Set<String> = ["created", "modified", "version", "comment", "identifier", "requirement", "tries"]
+
+    /// Whether a stored rule is exactly what `defineRight` wrote: every `rightDefinition` entry,
+    /// `rightPrompt` in every localization (a planted rule could show any text), and nothing
+    /// else except `bookkeeping` and false flags. An extra key such as `entitled` or
+    /// `mechanisms` could grant access without an admin.
+    static func isOwnDefinition(_ stored: [String: Any]) -> Bool {
+        let prompts = stored["default-prompt"] as? [String: String] ?? [:]
+        return rightDefinition.allSatisfy { key, value in (stored[key] as? NSObject)?.isEqual(value) ?? false }
+            && !prompts.isEmpty && prompts.values.allSatisfy { $0 == rightPrompt }
+            && stored.allSatisfy { key, value in
+                rightDefinition[key] != nil || key == "default-prompt" || bookkeeping.contains(key)
+                    || (value as? NSNumber).map { $0 == false } == true
+            }
+    }
+
     public static let refused = "An administrator has to allow the restore."
 
+    /// Throws unless the app's authorization (external form) holds the restore right under the
+    /// daemon's own rule, which `defineRight` writes first if needed. Once written, only root or
+    /// an admin can change it, so it still applies when the rights are copied. Non-interactive:
+    /// the app already prompted.
     static func check(_ external: Data) throws {
         let refused = Failure(description: RestoreService.refused)
         guard external.count == MemoryLayout<AuthorizationExternalForm>.size else { throw refused }
@@ -446,19 +445,19 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
         var reference: AuthorizationRef?
         guard AuthorizationCreateFromExternalForm(&form, &reference) == errAuthorizationSuccess, let reference else { throw refused }
         defer { AuthorizationFree(reference, []) }
-        guard RestoreAuthorization.copyRight(reference, interactive: false) else { throw refused }
+        guard defineRight(), RestoreAuthorization.copyRight(reference, interactive: false) else { throw refused }
     }
 }
 
-/// The app's side of the right to restore a home folder. The external form the daemon checks
-/// is only good while this authorization lives, so the app keeps it for as long as it restores.
+/// The app's side of the restore right. The external form is only valid while this object
+/// lives, so the app keeps it for the whole restore.
 public final class RestoreAuthorization: @unchecked Sendable {
     private let reference: AuthorizationRef
-    /// What goes with each message to the daemon.
+    /// Sent with each message to the daemon.
     public let externalForm: Data
 
-    /// Has an administrator authenticate for `Identity.restoreRight`. Blocks while macOS asks,
-    /// so it is made away from the main thread. Throws when the administrator says no.
+    /// Prompts for admin authentication for `Identity.restoreRight`. Blocks while the prompt
+    /// is up, so call it off the main thread. Throws if denied.
     public init() throws {
         var made: AuthorizationRef?
         guard AuthorizationCreate(nil, nil, [], &made) == errAuthorizationSuccess, let made else {

@@ -2,16 +2,14 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// Starts the real pbs-mackup-run against a stand-in client, in a private home folder
-// (`PBS_MACKUP_HOME`), and looks at what it leaves behind. These tests take and mount real APFS
-// snapshots, so they only run with PBS_MACKUP_SNAPSHOT_TESTS=1 (`just test-snapshots`) and need
-// Full Disk Access for the terminal. They never touch PBS, the Keychain or the real state.
+// Runs the real pbs-mackup-run against a stub client in a private home (`PBS_MACKUP_HOME`).
+// RunToolTests take and mount real APFS snapshots, so they need PBS_MACKUP_SNAPSHOT_TESTS=1
+// (`just test-snapshots`) and Full Disk Access for the terminal. No PBS, Keychain or real state.
 
 private let token = "TOKEN-SECRET-7f3a", key = "KEY-SECRET-91bc"
 
-/// The stand-in client, compiled for each test: it has to be a real program called
-/// `proxmox-backup-client`, because an orphan is only stopped if it is one. PBS_MACKUP_STUB says
-/// what it does.
+/// Stub client, compiled per test. It must be a real binary named `proxmox-backup-client`: orphan
+/// cleanup only kills processes with that name. PBS_MACKUP_STUB selects its behaviour.
 private let stub = #"""
     #include <copyfile.h>
     #include <dirent.h>
@@ -151,16 +149,16 @@ private final class Fixture {
 
     /// `reachable: false` names a port nothing listens on.
     init(reachable: Bool = true) throws {
-        // Under the real temporary folder: it is on the Data volume, so it is in the snapshot.
+        // Real temp dir: it's on the Data volume, so it ends up in the snapshot.
         home = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("pbs-mackup-test-\(UUID().uuidString)")
         let source = home.appendingPathComponent("Source"), bin = home.appendingPathComponent("bin")
         for folder in [source, bin] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
-        // Two files to check after the backup, one with an attribute. An old modification date
-        // also moves the creation date back to it, so a faithful copy can match both.
+        // Two files to verify, one with an xattr. An old mtime also pulls the creation date back,
+        // so a faithful copy can match both.
         for name in ["a.txt", "tagged.txt"] {
             let file = source.appendingPathComponent(name)
             try Data("hello \(name)".utf8).write(to: file)
-            // Not a quarantine attribute: macOS rewrites that one when the stand-in copies the file.
+            // Not com.apple.quarantine: macOS rewrites that one when the stub copies the file.
             if name == "tagged.txt" { setxattr(file.path, "org.example.note", "kept", 4, 0, 0) }
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)], ofItemAtPath: file.path)
         }
@@ -170,7 +168,7 @@ private final class Fixture {
         let compiled = tool("/usr/bin/cc", ["-o", client.path, code.path])
         try #require(compiled.status == 0, "\(compiled.output)")
 
-        // A listening socket stands in for the server: a run only checks that it can connect.
+        // Fake server: a run only checks that it can connect.
         let listener = socket(AF_INET, SOCK_STREAM, 0)
         self.listener = listener
         var address = sockaddr_in()
@@ -207,25 +205,25 @@ private final class Fixture {
             .appendingPathComponent(".build/debug/pbs-mackup-run")
     }
 
-    /// What the stand-in does when asked to restore a file: nil for a faithful copy, "alter" for a changed one.
+    /// Stub restore behaviour: nil for a faithful copy, "alter" for a modified one.
     var extract: String?
 
-    func start(_ mode: String, _ arguments: [String] = ["--manual"]) throws -> (process: Process, output: Pipe) {
+    /// `adding`: extra env vars, e.g. `PBS_MACKUP_APP`.
+    func start(_ mode: String, _ arguments: [String] = ["--manual"], adding: [String: String] = [:]) throws -> (process: Process, output: Pipe) {
         let process = Process(), output = Pipe()
         process.executableURL = runTool
         process.arguments = arguments
         environment["PBS_MACKUP_STUB"] = mode
         environment["PBS_MACKUP_STUB_EXTRACT"] = extract
-        process.environment = environment
+        process.environment = environment.merging(adding) { $1 }
         process.standardOutput = output
         process.standardError = output
         try process.run()
         return (process, output)
     }
 
-    /// Runs to the end; returns the exit status and what the tool printed.
-    func run(_ mode: String, _ arguments: [String] = ["--manual"]) throws -> (status: Int32, output: String) {
-        let (process, output) = try start(mode, arguments)
+    func run(_ mode: String, _ arguments: [String] = ["--manual"], adding: [String: String] = [:]) throws -> (status: Int32, output: String) {
+        let (process, output) = try start(mode, arguments, adding: adding)
         let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         process.waitUntilExit()
         return (process.terminationStatus, text)
@@ -242,14 +240,12 @@ private final class Fixture {
     var mounted: Bool { LocalSnapshot.isMounted(Paths.mount) }
 }
 
-/// The local snapshots Time Machine and anyone else hold right now.
 private func localSnapshots() -> Set<String> {
     Set(tool("/usr/bin/tmutil", ["listlocalsnapshots", "/"]).output.split(separator: "\n")
         .filter { $0.hasPrefix("com.apple.TimeMachine.") }.map(String.init))
 }
 
-/// Tests that move the app's files with PBS_MACKUP_HOME share that one environment variable, so
-/// they run one after another.
+/// Serialized: these tests share the PBS_MACKUP_HOME env var.
 @Suite(.serialized)
 struct PrivateHomeTests {
 @Test func aMeasurementIsKeptForItsFolder() throws {
@@ -263,14 +259,14 @@ struct PrivateHomeTests {
     let sizes = try FolderSizes.measure(folder, smallest: 0)
     let file = try sizes.save()
     #expect(file.path.hasPrefix(Paths.sizes.path) && Paths.sizes.path.hasPrefix(Paths.guarded.path))
-    // Its folder is in the home folder in a signed build, and no backup is to take it.
+    // In a signed build this folder lives in the home folder; keep it out of backups.
     #expect(getxattr(Paths.sizes.path, SampleCheck.timeMachineExclusion, nil, 0, 0, XATTR_NOFOLLOW) >= 0)
     #expect(FolderSizes.load(for: folder)?.root == sizes.root)
     #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int == 0o600)
 }
 
 @Test func aPaperKeyTypedBackInIsTheKey() throws {
-    // PBS_MACKUP_HOME makes the key a file in a private folder instead of a Keychain item.
+    // With PBS_MACKUP_HOME the key is a file, not a Keychain item.
     let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-key-\(UUID().uuidString)")
     setenv("PBS_MACKUP_HOME", home.path, 1)
     defer { unsetenv("PBS_MACKUP_HOME"); try? FileManager.default.removeItem(at: home) }
@@ -283,7 +279,7 @@ struct PrivateHomeTests {
     #expect(paper.contains("Fingerprint: aa:bb:cc"))
     try Keychain.set(.encryptionKey, Data())                       // lose the key,
     #expect(try KeyStore.status().present == false)
-    #expect(try KeyStore.importKey(Data(paper.utf8)).fingerprint == "aa:bb:cc")   // and get it back from the page
+    #expect(try KeyStore.importKey(Data(paper.utf8)).fingerprint == "aa:bb:cc")   // and restore it from paper
     #expect(try Keychain.get(.encryptionKey) == key)
 
     let copy = home.appendingPathComponent("recovery.json")
@@ -293,7 +289,7 @@ struct PrivateHomeTests {
 }
 
 @Test func anExistingItemIsOnlyReplacedWhenAskedTo() throws {
-    let fixture = try Fixture()                     // its stand-in client restores copies of the fixture's Source folder
+    let fixture = try Fixture()                     // the stub restores copies from Source
     let client = try Client(config: Config.load())
     let folder = fixture.home.appendingPathComponent("Restored")
     func restore(_ conflict: Client.Conflict) throws -> String? {
@@ -302,7 +298,7 @@ struct PrivateHomeTests {
     }
     func contents(_ name: String) -> String? { try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8) }
 
-    #expect(try restore(.skip) == "a.txt")          // nothing there yet: every choice just restores
+    #expect(try restore(.skip) == "a.txt")          // no conflict yet: any choice restores
     #expect(contents("a.txt") == "hello a.txt")
     try Data("my newer text".utf8).write(to: folder.appendingPathComponent("a.txt"))
 
@@ -317,7 +313,7 @@ struct PrivateHomeTests {
 }
 
 @Test func aSampledLaterNameOfAHardLinkIsRestoredWithTheNameItLinksTo() throws {
-    let fixture = try Fixture()                     // its stand-in stores a later name as a link, as the client does
+    let fixture = try Fixture()                     // like the client, the stub stores later names as hard links
     let source = fixture.home.appendingPathComponent("Source")
     let folder = source.appendingPathComponent("RestoreTest")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -333,25 +329,25 @@ struct PrivateHomeTests {
         _ = try client.capture(["catalog", "extract", snapshot, "Source.pxar", Client.pathArgument(item), into.path])
     }
 
-    // Alone, the later name cannot be restored: the name it links to is not there.
+    // Alone, the second name can't be restored: its link target is missing.
     let alone = fixture.home.appendingPathComponent("alone")
     #expect {
         try extract("RestoreTest/hardlink-b.txt", alone)
     } throws: { SampleCheck.hardLinkFolder(in: "\($0)") == "RestoreTest" }
 
-    // The check restores the first name too, and compares the real content.
+    // The check restores the target too and compares real content.
     asked = []
     let target = fixture.home.appendingPathComponent("check")
     try SampleCheck.restore("RestoreTest/hardlink-b.txt", in: source, into: target, extract: extract)
     #expect(asked == ["RestoreTest/hardlink-b.txt", "RestoreTest/hardlink-a.txt", "RestoreTest/hardlink-b.txt"])
     #expect(SampleCheck.differences(original: later, restored: target.appendingPathComponent("hardlink-b.txt")) == [])
 
-    // The first name on its own needs nothing else.
+    // The target alone needs nothing else.
     asked = []
     try SampleCheck.restore("RestoreTest/hardlink-a.txt", in: source, into: fixture.home.appendingPathComponent("check-a"), extract: extract)
     #expect(asked == ["RestoreTest/hardlink-a.txt"])
 
-    // A link whose first name the snapshot lacks still cannot be restored, and says why.
+    // A link whose target is missing from the snapshot fails, with a reason.
     func losing(_ item: String, _ into: URL) throws {
         if item == "RestoreTest/hardlink-a.txt" { throw Client.Failure(description: "no such path in Source.pxar: \(item)") }
         try extract(item, into)
@@ -369,20 +365,65 @@ struct PrivateHomeTests {
 
 @Test func aRunningClientShowsItsSecretsToNoOtherProgram() throws {
     let fixture = try Fixture()
-    setenv("PBS_MACKUP_STUB", "hang", 1)            // the stand-in stays, as a client does while it backs up
+    setenv("PBS_MACKUP_STUB", "hang", 1)            // keep running, like a client mid-backup
     defer { unsetenv("PBS_MACKUP_STUB") }
     let client = try Client(config: Config.load()).start(["backup"], mergingErrors: true)
     defer { client.signal(SIGKILL); client.wait() }
     try fixture.waitFor("client-started")
-    // What every program of the user can read of another: its arguments and its environment.
+    // Any process of the same user can read argv and env vars.
     let shown = tool("/bin/ps", ["-E", "-ww", "-o", "command=", "-p", "\(client.pid)"]).output
     try #require(shown.contains("PBS_PASSWORD_FD=3"), "ps did not show the environment: \(shown)")
     #expect(!shown.contains(token) && !shown.contains(key))
-    // The token went over descriptor 3, as one line.
+    // Token arrived on fd 3 as one line.
     #expect(try String(contentsOf: fixture.home.appendingPathComponent("client-token"), encoding: .utf8) == token + "\n")
-    // And the client ends when it is interrupted, which is how a run is cancelled.
+    // SIGINT ends the client; that's how a run is cancelled.
     client.interrupt()
     #expect(client.wait() == SIGINT)
+}
+
+@Test func theQuestionSaysFirstWhenItIsNotTheAppThatAsks() throws {
+    let fixture = try Fixture()
+    // The user refuses; the error carries the prompt text (what follows "PBS Mackup is trying to").
+    // This test process is the caller, so it's the one named.
+    let saysNo = ["PBS_MACKUP_CONFIRM": "refuse"]
+    let asApp = saysNo.merging(["PBS_MACKUP_APP": "1"]) { $1 }
+    let me = try #require(Asker.name(of: getpid()))
+    let notTheApp = "Not confirmed: act for a program other than the PBS Mackup app, one that calls itself “\(me)”, and "
+
+    // From the app: the prompt says what and where.
+    let export = ["export-key", "/tmp/recovery.json"]
+    #expect(try fixture.run("ok", export, adding: asApp).output
+            == "Not confirmed: export the encryption key of your backups to “/tmp/recovery.json”\n")
+    // Any other caller: the prompt first says it isn't the app.
+    #expect(try fixture.run("ok", export, adding: saysNo).output
+            == notTheApp + "export the encryption key of your backups to “/tmp/recovery.json”\n")
+    // Relative paths are resolved; long ones are truncated in the middle.
+    let relative = try fixture.run("ok", ["export-key", "recovery.json"], adding: saysNo).output
+    #expect(relative.hasSuffix("/recovery.json”\n") && !relative.contains("“recovery.json”"), "\(relative)")
+    let long = "/tmp/" + String(repeating: "folder/", count: 20) + "recovery.json"
+    #expect(try fixture.run("ok", ["export-key", long], adding: asApp).output
+            == "Not confirmed: export the encryption key of your backups to “/tmp/folder/folder/folder/fol…er/folder/folder/recovery.json”\n")
+    // A path can't inject newlines or close the quotes.
+    #expect(try fixture.run("ok", ["export-key", "/tmp/a”\nb"], adding: asApp).output
+            == "Not confirmed: export the encryption key of your backups to “/tmp/a' b”\n")
+    // Restore names the destination; from the app there's no prompt at all.
+    let restore = ["restore", "host/test-mac/2026-01-02T03:04:05Z", "Source.pxar", "a.txt", "/tmp/restored"]
+    #expect(try fixture.run("ok", restore, adding: saysNo).output
+            == notTheApp + "restore files from your backups into “/tmp/restored”\n")
+    #expect(!FileManager.default.fileExists(atPath: "/tmp/restored/a.txt"))
+    #expect(try fixture.run("ok", ["paper-key"], adding: saysNo).output == notTheApp + "print the encryption key of your backups\n")
+    #expect(try fixture.run("ok", ["paper-key"], adding: asApp).output == "Not confirmed: print the encryption key of your backups\n")
+}
+
+@Test func theProgramThatAsksIsNamedByItsAppOrItsPath() {
+    #expect(Asker.name(path: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal") == "Terminal")
+    // A nested helper app is named after the outer app.
+    #expect(Asker.name(path: "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper")
+            == "Google Chrome")
+    #expect(Asker.name(path: "/bin/zsh") == "/bin/zsh")
+    #expect(Asker.name(path: NSHomeDirectory() + "/bin/tool") == "~/bin/tool")
+    #expect(Asker.name(of: 1) == nil)                   // launchd starts processes for anyone
+    #expect(Asker.name(of: getpid()) != nil)
 }
 
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["PBS_MACKUP_SNAPSHOT_TESTS"] == "1"))
@@ -390,8 +431,8 @@ struct RunToolTests {
     @Test func aRunReadsFromItsSnapshotAndLeavesNothingBehind() throws {
         let before = localSnapshots()
         let fixture = try Fixture()
-        // A file and a rule with ü in one piece, as git, unzip or a browser write it. Made
-        // with open, which keeps the name as it is given; Foundation would take the accent apart.
+        // File and rule with a precomposed ü (NFC), as git, unzip or browsers write it. Created
+        // with open(2), which keeps the bytes; Foundation would decompose it.
         let named = "Z\u{FC}rich.txt", rule = "B\u{FC}cher"
         let file = open(fixture.home.path + "/Source/" + named, O_CREAT | O_WRONLY, 0o600)
         #expect(file >= 0 && write(file, "hello", 5) == 5 && close(file) == 0)
@@ -410,30 +451,30 @@ struct RunToolTests {
         #expect(record.snapshot == "host/test-mac/2026-01-02T03:04:05Z")
         #expect(record.result.entries == 2)
         #expect(record.result.bytesUploaded == 4)
-        // All three files were restored and compared. The stand-in, like the client, only finds
-        // a name that reaches it byte for byte.
+        // All three files restored and compared. Like the client, the stub only matches names
+        // byte for byte.
         #expect(record.checkedFiles == 3)
         #expect(record.mismatches == nil)
-        #expect(fixture.exists("source-visible"))        // the client was pointed at an existing folder inside the mount
+        #expect(fixture.exists("source-visible"))        // client got an existing folder inside the mount
         let noted = try Data(contentsOf: fixture.home.appendingPathComponent("client-arguments"))
         let arguments = String(decoding: noted, as: UTF8.self)
         #expect(arguments.contains("Source.pxar:\(Paths.mount.path)/"))
-        // The settings manifest went up with it, whether or not login items could be read.
+        // Settings manifest is uploaded, whether or not login items could be read.
         #expect(arguments.contains("settings.conf:\(Paths.settingsManifest.path)"))
-        #expect(!FileManager.default.fileExists(atPath: Paths.settingsManifest.path))      // and is gone from the cache
-        // The default exclusions and the owner's own, encryption, change detection, a stable group.
-        // Each exclusion in one piece with its option, so that one with a dash in front is no option.
+        #expect(!FileManager.default.fileExists(atPath: Paths.settingsManifest.path))      // and removed from the cache
+        // Default and user exclusions, encryption, change detection, stable group.
+        // `--exclude=` joined to its value, so a pattern starting with - isn't parsed as a flag.
         for expected in ["--exclude=.DS_Store\n", "--exclude=/Library/Caches\n", "--exclude=*.tmp\n", "--exclude=-dash\n", "--crypt-mode\nencrypt\n",
                          "--change-detection-mode=metadata\n", "--backup-id\ntest-mac\n", "--ns\ntest\n", "--skip-tm-excluded\ntrue\n"] {
             #expect(arguments.contains(expected), "missing \(expected)")
         }
-        #expect(noted.range(of: Data("--exclude=\(rule)\n".utf8)) != nil)     // the rule's own bytes
+        #expect(noted.range(of: Data("--exclude=\(rule)\n".utf8)) != nil)     // exact bytes, not normalized
         #expect(!fixture.mounted)
         #expect(fixture.state.localSnapshot == nil)
         #expect(fixture.state.running == nil)
-        #expect(localSnapshots() == before)               // its own snapshot is gone, Time Machine's are all there
+        #expect(localSnapshots() == before)               // ours deleted, Time Machine's untouched
 
-        // No secret in the client's arguments or in the log; the token came over descriptor 3.
+        // No secret in argv or the log; the token came over fd 3.
         let log = try String(contentsOfFile: try #require(record.log), encoding: .utf8)
         for secret in [token, key] {
             #expect(!arguments.contains(secret))
@@ -453,13 +494,13 @@ struct RunToolTests {
         #expect(fixture.state.last?.changes == "everything read: no earlier backup to build on")
         #expect(fixture.state.changeBase?.snapshot == "host/test-mac/2026-01-02T03:04:05Z")
 
-        // One file edited, one folder made.
+        // Edit one file, create one folder.
         let source = fixture.home.appendingPathComponent("Source")
         let real = try #require(realpath(source.path, nil).map { pointer -> String in defer { free(pointer) }; return String(cString: pointer) })
         try Data("changed".utf8).write(to: source.appendingPathComponent("a.txt"))
         try FileManager.default.createDirectory(at: source.appendingPathComponent("new folder"), withIntermediateDirectories: false)
         try Data("new".utf8).write(to: source.appendingPathComponent("new folder/b.txt"))
-        // As in the fixture: an old modification date, so the stand-in's copy can match the creation date.
+        // Old mtime, as in the fixture, so the stub's copy can match the creation date.
         for name in ["a.txt", "new folder/b.txt"] {
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_600_000_000)],
                                                   ofItemAtPath: source.appendingPathComponent(name).path)
@@ -473,7 +514,7 @@ struct RunToolTests {
         #expect(fixture.state.last?.changes == "2 changed folders read, the rest taken over from host/test-mac/2026-01-02T03:04:05Z")
         #expect(!fixture.exists("cache/changed-folders"))
 
-        // Other exclusions: what was taken over could be wrong, so everything is read.
+        // Exclusions changed: the reused metadata may be wrong, so read everything.
         var config = try Config.load()
         config.excludes.append("*.bak")
         try config.save()
@@ -483,7 +524,7 @@ struct RunToolTests {
         result = try fixture.run("ok", ["--full"])
         #expect(try !arguments().contains("--changed-dirs"))
         #expect(fixture.state.last?.changes == "everything read: asked to")
-        // Nothing changed since: an empty list, and the client is told so.
+        // Nothing changed: an empty list is still passed.
         result = try fixture.run("ok")
         #expect(try arguments().contains("--changed-dirs\n"))
         #expect(fixture.state.last?.changes == "0 changed folders read, the rest taken over from host/test-mac/2026-01-02T03:04:05Z")
@@ -497,7 +538,7 @@ struct RunToolTests {
         let client = try #require(fixture.state.running?.clientPID)
         kill(first.processIdentifier, SIGKILL)
         first.waitUntilExit()
-        #expect(fixture.mounted)                          // the killed run left its mount,
+        #expect(fixture.mounted)                          // the killed run left a mount,
         #expect(localSnapshots().count == before.count + 1)   // its snapshot,
         #expect(kill(client, 0) == 0)                     // and its client
 
@@ -518,7 +559,7 @@ struct RunToolTests {
         let second = try fixture.run("ok")
         #expect(second.status == Runner.Exit.alreadyRunning.rawValue)
         #expect(second.output.contains("already running"))
-        #expect(fixture.state.running?.pid == first.processIdentifier)   // the first run is untouched
+        #expect(fixture.state.running?.pid == first.processIdentifier)   // first run untouched
 
         let cancelled = Date()
         kill(first.processIdentifier, SIGTERM)
@@ -540,7 +581,7 @@ struct RunToolTests {
         #expect(record.trigger == .scheduled)
         #expect(record.reason?.contains("not reachable") == true)
         #expect(fixture.state.consecutiveFailures == 0)
-        #expect(!fixture.exists("client-arguments"))      // nothing was started,
+        #expect(!fixture.exists("client-arguments"))      // no client started,
         #expect(localSnapshots() == before)               // and no snapshot was taken
     }
 
@@ -556,8 +597,8 @@ struct RunToolTests {
         #expect(record.checkedFiles == 2)
         #expect(record.mismatches?.sorted() == ["a.txt (contents)", "tagged.txt (contents)"])
         #expect(record.reason?.contains("a.txt (contents)") == true)
-        #expect(record.snapshot == "host/test-mac/2026-01-02T03:04:05Z")   // the snapshot exists; the record says which
-        #expect(fixture.state.changeBase == nil)          // but the next run takes nothing over from it
+        #expect(record.snapshot == "host/test-mac/2026-01-02T03:04:05Z")   // the snapshot exists and is recorded
+        #expect(fixture.state.changeBase == nil)          // but isn't used as a change base
         #expect(fixture.state.consecutiveFailures == 1)
         #expect(fixture.state.lastSuccess == nil)
         #expect(!fixture.mounted)
@@ -565,7 +606,7 @@ struct RunToolTests {
     }
 
     @Test func aFileTheBackupLostFailsTheRunWhateverTheOwnerLeavesOut() throws {
-        let fixture = try Fixture()                       // the owner leaves out *.tmp, which a.txt is not
+        let fixture = try Fixture()                       // excludes *.tmp, which doesn't match a.txt
         var result = try fixture.run("ok")
         #expect(result.status == 0, "\(result.output)")
         #expect(fixture.state.changeBase != nil)
@@ -576,13 +617,13 @@ struct RunToolTests {
         #expect(record.step == .verify)
         #expect(record.checkedFiles == 2)
         #expect(record.mismatches == ["a.txt (cannot be restored: no such path in Source.pxar: a.txt)"])
-        #expect(fixture.state.changeBase == nil)          // the earlier basis is gone too: the next run reads everything
+        #expect(fixture.state.changeBase == nil)          // old change base dropped: next run reads everything
     }
 
     @Test func aMissingFileIsForgivenUnderARuleTheCheckCannotJudge() throws {
         let fixture = try Fixture()
         var config = try Config.load()
-        config.excludes = ["**/drafts"]                   // may well leave out a.txt, as far as the check can tell
+        config.excludes = ["**/drafts"]                   // the check can't rule out that this excludes a.txt
         try config.save()
         let result = try fixture.run("lose")
         #expect(result.status == 0, "\(result.output)")

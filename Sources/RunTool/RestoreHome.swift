@@ -2,9 +2,9 @@ import Darwin
 import Foundation
 import PBSMackupKit
 
-// `restore-home`: the whole home folder of a user back from a backup, on a Mac that was set up
-// anew. Run with sudo from the account of another administrator; README "After losing the Mac".
-// That it runs as root, and not for the app, is what its entry in `commands` says.
+// `restore-home`: restores a user's whole home folder onto a freshly set up Mac. Run with sudo
+// from another admin account; see README "After losing the Mac". Its `commands` entry marks it
+// as root-only, not callable by the app.
 
 let restoreHomeArguments = "<user> <repository> <key file> [--ns <namespace>] [--from <backup id> | --snapshot <snapshot>] "
     + "[--archive <folder>.pxar] [--fingerprint <fingerprint>] [--yes]"
@@ -47,8 +47,8 @@ func restoreHome(_ call: Call) throws -> Data {
     let archive = options["--archive"] ?? Config.archiveName(for: account.home.path)
     let snapshot = try HomeRestore.choose(from: client.snapshots(group: nil), archive: archive,
                                           requested: options["--snapshot"], group: options["--from"])
-    // The user is logged out now and can log in while the restore runs: it works in a folder
-    // only root can enter, as the restore daemon does.
+    // The user may log in while this runs, so restore into the root-only staging folder, as
+    // the daemon does.
     let places = HomeRestore.Places(home: account.home)
     try HomeRestore.preflight(places, size: snapshot.size)
 
@@ -64,7 +64,12 @@ func restoreHome(_ call: Call) throws -> Data {
 
     try HomeRestore.restore(client, snapshot: snapshot.name, archive: archive, into: places) { FileHandle.standardOutput.write($0) }
 
-    let notes = HomeRestore.adapt(places.restored, to: account)
+    let notes: [String]
+    do { notes = try HomeRestore.adapt(places.restored, to: account) } catch {
+        // Unsafe items remain: don't swap it in, and don't leave it behind either.
+        HomeRestore.discard(places)
+        throw error
+    }
 
     try HomeRestore.swap(places)
     return Data((notes + ["""
@@ -76,8 +81,7 @@ func restoreHome(_ call: Call) throws -> Data {
         """]).joined(separator: "\n").utf8)
 }
 
-/// Asks for a secret at the terminal without showing it; reads a line of standard input when
-/// there is no terminal.
+/// Prompts for a secret without echo; reads a line from stdin when it isn't a tty.
 func secret(_ prompt: String) throws -> String {
     var buffer = [CChar](repeating: 0, count: 1024)
     defer { memset_s(&buffer, buffer.count, 0, buffer.count) }

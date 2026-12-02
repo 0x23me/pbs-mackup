@@ -91,7 +91,7 @@ import Testing
 }
 
 @Test func theBatteryIsAskedOfTheSystem() {
-    // Whatever Mac this runs on: a charge between empty and full, or no battery at all.
+    // Depends on the Mac: a charge in 0...100, or no battery.
     if let battery = Power.battery() { #expect((0...100).contains(battery.percent)) }
 }
 
@@ -113,15 +113,15 @@ import Testing
     ])
     func found(_ query: String) -> [String] { index.search(query).items.map(\.path) }
 
-    // Names that start with the word, then names where it starts a part; shorter paths first.
+    // Prefix matches first, then word-start matches; shorter paths first.
     #expect(found("invoice") == ["Invoices", "Invoices/2026/Invoice March.pdf", "notes/vat invoice.txt", "archive/old-invoices.zip"])
-    // Case, accents and the way a letter is composed make no difference.
+    // Insensitive to case, accents and Unicode normalization (NFC/NFD).
     #expect(Set(found("zurich")) == ["Fotos/Zürich été.jpg", "Fotos/Zu\u{308}rich nfd.jpg"])
     #expect(found("ZÜRICH ete") == ["Fotos/Zürich été.jpg"])
-    // Every word has to match; a word may match a folder above.
+    // All words must match; a word may match a parent folder.
     #expect(found("2026 march") == ["Invoices/2026/Invoice March.pdf"])
     #expect(found("noc 39c3") == ["39c3-1785-deu-eng-Building_a_NOC_from_scratch.mp4"])
-    // Letters in order, with little in between.
+    // Fuzzy: letters in order, small gaps.
     #expect(found("invpdf") == ["Invoices/2026/Invoice March.pdf"])
     #expect(found("rdm") == ["readme.md"])
     #expect(found("nothing like this").isEmpty)
@@ -196,26 +196,26 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(notice?.title == "Backups are failing")
     #expect(notice?.body == "The last 3 backups failed. The datastore is full.")
     state.finish(record(.failed, at: start.addingTimeInterval(4 * 3600)))
-    #expect(notices.check(state, now: start.addingTimeInterval(4 * 3600)) == nil)        // said once
+    #expect(notices.check(state, now: start.addingTimeInterval(4 * 3600)) == nil)        // only once
 
     state.finish(record(.success, at: start.addingTimeInterval(5 * 3600)))
     #expect(notices.check(state, now: start.addingTimeInterval(5 * 3600)) == nil)
     for hour in 6...8 { state.finish(record(.failed, at: start.addingTimeInterval(Double(hour) * 3600))) }
-    #expect(notices.check(state, now: start.addingTimeInterval(8 * 3600))?.title == "Backups are failing")   // and again after a success
+    #expect(notices.check(state, now: start.addingTimeInterval(8 * 3600))?.title == "Backups are failing")   // re-armed by a success
 }
 
 @Test func skippedRunsAreQuietUntilThreeDaysWithoutABackup() {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     var state = State(), notices = Notices()
     state.finish(record(.success, at: start))
-    for hour in 1...48 {     // two days away from the server
+    for hour in 1...48 {     // two days without the server
         state.finish(record(.skipped, at: start.addingTimeInterval(Double(hour) * 3600), reason: "The server is not reachable."))
         #expect(notices.check(state, now: start.addingTimeInterval(Double(hour) * 3600)) == nil)
     }
     #expect(state.consecutiveFailures == 0)
     let later = start.addingTimeInterval(3 * 86400 + 3600)
     #expect(notices.check(state, now: later)?.title == "No backup for three days")
-    #expect(notices.check(state, now: later.addingTimeInterval(3600)) == nil)             // said once
+    #expect(notices.check(state, now: later.addingTimeInterval(3600)) == nil)             // only once
     state.finish(record(.success, at: later.addingTimeInterval(7200)))
     #expect(notices.check(state, now: later.addingTimeInterval(7300)) == nil)
 }
@@ -226,7 +226,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
         return Client.Snapshot(name: "host/mac/d\(day)h\(hour)", time: time, archives: ["Documents.pxar"], size: nil)
     }
     func entry(_ mtime: Int64, _ size: Int64) -> Client.Entry { Client.Entry(name: "notes.txt", type: "file", mtime: mtime, size: size) }
-    // Newest first, as the server lists them. The file does not exist on day 0 and changes on days 1, 2 and 4.
+    // Newest first, as the server lists them. File is missing on day 0, changes on days 1, 2 and 4.
     let seen: [(snapshot: Client.Snapshot, entry: Client.Entry?)] = [
         (snapshot(5, 9), entry(400, 30)), (snapshot(4, 18), entry(400, 30)), (snapshot(4, 9), entry(200, 20)),
         (snapshot(3, 9), entry(200, 20)), (snapshot(2, 18), entry(200, 20)), (snapshot(2, 9), entry(100, 10)),
@@ -252,7 +252,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     chmod(root.appendingPathComponent("closed.txt").path, 0)
     var seen = Set<String>()
     for _ in 0..<40 { seen.formUnion(SampleCheck.pick(in: root, count: 10, maxBytes: 1000)) }
-    // Library/Caches only counts at the top of the folder; deeper down it is an ordinary folder.
+    // Library/Caches is only excluded at the top level; deeper down it's an ordinary folder.
     #expect(seen == ["a.txt", "sub/b.txt", "sub/Library/Caches/kept.txt"])
 }
 
@@ -262,7 +262,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     func write(_ path: String, megabytes: Int) throws {
         let file = root.appendingPathComponent(path)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Not all zeros, so the size on disk is the size.
+        // Not all zeros, so the on-disk size is the file size.
         try Data((0..<megabytes << 20).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: file)
     }
     try write("work/report.bin", megabytes: 3)
@@ -277,9 +277,9 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
 
     let megabyte: Int64 = 1 << 20
     let sizes = try FolderSizes.measure(root.path, smallest: megabyte)
-    #expect(sizes.root.bytes == 12 * megabyte)          // the copy counts like Finder counts it, the second name does not
+    #expect(sizes.root.bytes == 12 * megabyte)          // the clone counts (as in Finder), the hard link doesn't
     #expect(sizes.root.shared == 3 * megabyte)
-    #expect(sizes.root.leftOut == 4 * megabyte)         // the trash, the marked folder and the caches
+    #expect(sizes.root.leftOut == 4 * megabyte)         // .Trash, the Time Machine-excluded folder, Caches
     #expect(sizes.root.files == 7)
     #expect(sizes.unreadable == 0)
     #expect(sizes.names["node_modules"] == .init(count: 1, bytes: 2 * megabyte))
@@ -289,7 +289,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(work.children.map(\.name) == ["report copy.bin", "report.bin", "project"]
             || work.children.map(\.name) == ["report copy.bin", "report link.bin", "project"])
 
-    // What the owner's rules make of it.
+    // Apply user exclusion rules.
     #expect(LeaveOut.tally(sizes, rules: []) == .init(backedUp: 8 * megabyte, byRules: 0, automatic: 4 * megabyte, shared: 3 * megabyte))
     let rules = ["node_modules", LeaveOut.rule(forPath: "work/report copy.bin")]
     #expect(LeaveOut.tally(sizes, rules: rules).byRules == 5 * megabyte)
@@ -309,7 +309,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(LeaveOut.path(of: "node_modules") == nil)
     #expect(LeaveOut.matches("/Movies", relative: "Movies"))
     #expect(!LeaveOut.matches("/Movies", relative: "code/Movies"))
-    #expect(!LeaveOut.matches("/Movies", relative: "Movies/2024"))      // the folder is left out, so what is below never comes up
+    #expect(!LeaveOut.matches("/Movies", relative: "Movies/2024"))      // never reached: the parent is already excluded
     #expect(LeaveOut.matches("node_modules", relative: "code/app/node_modules"))
     #expect(!LeaveOut.matches("node_modules", relative: "code/node_modules_old"))
     #expect(LeaveOut.matches("*.iso", relative: "Downloads/ubuntu.iso"))
@@ -346,7 +346,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
 }
 
 @Test func theChangeLogNamesWhatChangedAndNothingElse() throws {
-    // Not under /var/folders: nothing else should write here while the test looks.
+    // Not under /var/folders, so nothing else writes here during the test.
     let root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches/pbs-mackup-test-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
     let manager = FileManager.default
@@ -358,7 +358,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     let data = root.appendingPathComponent("data").path
     let marker = root.appendingPathComponent("marker")
 
-    // Nothing after the position: nothing reported, even though the folders were just made.
+    // No events after the position, even though the folders were just created.
     usleep(1_500_000)
     let start = try #require(ChangeLog.position(of: data))
     #expect(ChangeLog.changes(below: [data], since: start, marker: marker) == .changes(.init()))
@@ -376,10 +376,10 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
             == ["r/mnt\(data)/made", "r/mnt\(data)/new name", "r/mnt\(data)/old name",
                 "d/mnt\(data)", "d/mnt\(data)/edited", "d/mnt\(data)/gets a file"])
 
-    // A later position leaves the earlier changes out.
+    // A later position excludes earlier changes.
     let later = try #require(ChangeLog.position(of: data))
     #expect(ChangeLog.changes(below: [data], since: later, marker: marker) == .changes(.init()))
-    // A position from another log, or ahead of this one, is no basis.
+    // A position from another log, or ahead of this one, is unusable.
     #expect(ChangeLog.changes(below: [data], since: .init(event: start.event, log: "other"), marker: marker)
             == .unusable("macOS started its change log over"))
     #expect(ChangeLog.changes(below: [data], since: .init(event: later.event + 1_000_000_000, log: later.log), marker: marker)
@@ -387,8 +387,8 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
 }
 
 @Test func aFileWrittenWhileItStaysOpenHasItsFolderRead() throws {
-    // A database's write-ahead log, which a daemon keeps open and writes to: macOS logs the
-    // change only when it is closed. The snapshot catches it in between.
+    // E.g. a database WAL a daemon keeps open: FSEvents only logs the change on close, but the
+    // snapshot can capture it in between.
     let root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches/pbs-mackup-test-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: root) }
     for folder in ["data/db", "data/mapped", "data/quiet", "marker"] {
@@ -408,7 +408,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     let mapping = open(shm, O_RDWR)
     try #require(mapping >= 0)
     let memory = try #require(mmap(nil, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, mapping, 0))
-    close(mapping)  // the mapping stays, with no descriptor to show for it
+    close(mapping)  // the mmap stays without an open fd
     defer { munmap(memory, 16384) }
     usleep(1_500_000)
     let start = try #require(ChangeLog.position(of: data))
@@ -419,9 +419,9 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     memory.storeBytes(of: UInt64(42), toByteOffset: 64, as: UInt64.self)
     msync(memory, 16384, MS_SYNC)
 
-    // The log alone has nothing: this is the gap.
+    // The event log alone misses both: this is the gap.
     #expect(ChangeLog.changes(below: [data], since: start, marker: marker, writing: { [] }) == .changes(.init()))
-    // Asked which files are open for writing, both folders are read, and only those.
+    // With the files open for writing, both folders are read, and only those.
     guard case .changes(let changes) = ChangeLog.changes(below: [data], since: start, marker: marker) else {
         Issue.record("the change log gave no answer"); return
     }
@@ -435,7 +435,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(Runner.isDue(state, intervalMinutes: 60, now: last))
     state.finish(record(.success, at: last))
     #expect(!Runner.isDue(state, intervalMinutes: 60, now: last.addingTimeInterval(55 * 60)))
-    #expect(Runner.isDue(state, intervalMinutes: 60, now: last.addingTimeInterval(60 * 60 - 10)))     // launchd's timer is not exact
+    #expect(Runner.isDue(state, intervalMinutes: 60, now: last.addingTimeInterval(60 * 60 - 10)))     // launchd's timer isn't exact
     #expect(Runner.isDue(state, intervalMinutes: 15, now: last.addingTimeInterval(15 * 60)))
     #expect(Config(repository: "", namespace: "", backupID: "", sources: []).interval == 60)
 }
@@ -449,8 +449,8 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
 }
 
 @Test func fullDiskAccessIsSeenWhereThisMacKeepsItsPermissions() {
-    // The tests run with what the terminal has; the answer has to agree with a file only
-    // Full Disk Access opens, wherever this version of macOS keeps it.
+    // Tests inherit the terminal's permissions; the answer must match whether TCC.db (only
+    // readable with Full Disk Access) can be opened.
     let file = open("/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
     if file >= 0 { close(file) }
     #expect(FullDiskAccess.granted == (file >= 0))
@@ -459,16 +459,16 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
 @Test func theUploadSpeedIsSteadyWhileChunksArriveInBursts() {
     var speed = UploadSpeed()
     #expect(speed.add(bytes: 0, at: 0) == nil)
-    #expect(speed.add(bytes: 0, at: 1) == nil)               // too little to go by
-    // 100 MB every second, arriving as 200 MB every other second.
+    #expect(speed.add(bytes: 0, at: 1) == nil)               // not enough samples yet
+    // 100 MB/s, arriving as 200 MB every other second.
     var seen: [Double] = []
     for second in 2...30 {
         let bytes = Int64(second / 2 * 2) * 100_000_000
         if let now = speed.add(bytes: bytes, at: Double(second)), second >= 12 { seen.append(now) }
     }
-    #expect(seen.allSatisfy { abs($0 - 800_000_000) < 100_000_000 })   // 0.8 Gbit/s, give or take an eighth
+    #expect(seen.allSatisfy { abs($0 - 800_000_000) < 100_000_000 })   // 0.8 Gbit/s ± 1/8
     #expect(UploadSpeed.text(seen.last ?? 0) == "0.80 Gbit/s")
-    // The upload stops: the speed falls to nothing within the window, and the text goes away.
+    // Upload stops: speed drops to 0 within the window and the text disappears.
     var last: Double?
     for second in 31...45 { last = speed.add(bytes: 3_000_000_000, at: Double(second)) }
     #expect(last == 0)
@@ -477,7 +477,7 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(UploadSpeed.text(3_400_000) == "3.4 Mbit/s")
     #expect(UploadSpeed.text(130_000_000) == "0.13 Gbit/s")
     #expect(UploadSpeed.text(2_500_000_000) == "2.50 Gbit/s")
-    // A count that starts over is a new upload, not a negative speed.
+    // A counter reset is a new upload, not a negative speed.
     #expect(speed.add(bytes: 10, at: 46) == nil)
 }
 

@@ -1,28 +1,28 @@
 import Darwin
 import Foundation
 
-/// How the app asks the run tool for what needs the token or the key. The run tool listens as
-/// a launchd job (`Identity.helperLabel`) and takes a message only from the app, which macOS
-/// checks by the code signature of whoever sends it. So the run tool is no way for another
-/// program to the backups: started from a terminal, it has the owner confirm with Touch ID or
-/// the password instead. So does the helper of a build no developer signed, where macOS has
-/// no signature to check by; see `HelperConnection.checksCaller`.
+/// XPC interface the app uses for anything that needs the token or key.
+/// The run tool listens as a launchd job (`Identity.helperLabel`) and accepts messages only from
+/// the app, verified by macOS via code signature, so other processes can't use it to reach the
+/// backups. Run from a terminal, or in an unsigned build (no signature to check), it asks the
+/// user for Touch ID or the password instead; see `HelperConnection.checksCaller`.
 @objc public protocol HelperProtocol {
-    /// Runs one command of the run tool as if `arguments` were its command line, with `input`
-    /// in the place of standard input. Answers with what the command prints, or with its
-    /// error as a sentence.
+    /// Runs one run-tool command with `arguments` as argv and `input` as stdin.
+    /// Replies with its stdout, or with the error message.
     func call(_ arguments: [String], input: Data?, reply: @escaping (Data?, String?) -> Void)
 }
 
 public enum HelperConnection {
-    /// Lets `connection` carry messages only to and from a program that the developer of this
-    /// one signed as `identifier`; anyone else's are dropped by macOS. False when this program
-    /// no longer matches its own signature: such a connection is not to be used. A build no
-    /// developer signed has nobody to ask for and talks to anyone.
+    /// Restricts `connection` to a peer signed by our team as `identifier`, at least
+    /// `Signature.lowestVersion` if it has a version; macOS drops anything else.
+    /// Returns false if this process no longer matches its own signature; don't use the
+    /// connection then.
+    /// Unsigned builds have no team to require and accept any peer.
     public static func restrict(_ connection: NSXPCConnection, to identifier: String) -> Bool {
         switch Signature.own {
         case .team(let team):
-            guard let requirement = Signature.requirementText(team: team, identifier: identifier) else { return false }
+            guard let requirement = Signature.requirementText(team: team, identifier: identifier,
+                                                              fromVersion: Signature.lowestVersion(of: identifier)) else { return false }
             connection.setCodeSigningRequirement(requirement)
             return true
         case .nobody:
@@ -32,9 +32,8 @@ public enum HelperConnection {
         }
     }
 
-    /// Whether macOS checks who is at the other end of a connection `restrict` let through,
-    /// which it only does in a build a developer signed. Where it does not, any program of the
-    /// user can connect, and whoever answers has to ask the owner in its place.
+    /// Whether macOS verifies the peer (signed builds only). If not, any process of the user
+    /// can connect, so the receiver must ask the user to confirm.
     public static var checksCaller: Bool { checksCaller(signedBy: Signature.own) }
 
     static func checksCaller(signedBy signer: Signature.Signer) -> Bool {
@@ -43,11 +42,30 @@ public enum HelperConnection {
     }
 }
 
-/// The programs the owner has confirmed over the helper of a build no developer signed. Such a
-/// helper cannot tell who connects, so the owner confirms; asked once, they are not asked again
-/// for the same running program, which is the app while its windows are in use. Another program
-/// is another process and is asked about anew. A process is known by its id together with the
-/// moment it began: the id alone is given to another program once this one has ended.
+/// Display name of the calling process, for the confirmation prompt.
+/// The name is chosen by whoever built the program, so it proves nothing; the prompt only
+/// establishes that the caller is not the app.
+public enum Asker {
+    /// Nil for launchd (pid 1, parent of everything, names nobody) and for exited processes.
+    public static func name(of pid: pid_t) -> String? {
+        guard pid > 1 else { return nil }
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+        return name(path: String(decoding: path.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self))
+    }
+
+    /// The outermost enclosing `.app` name (as shown in Finder and the Dock), since a nested
+    /// helper app belongs to its parent. Otherwise the path, with ~ for home.
+    public static func name(path: String) -> String {
+        if let app = path.split(separator: "/").first(where: { $0.hasSuffix(".app") && $0.count > 4 }) {
+            return String(app.dropLast(4))
+        }
+        return (path as NSString).abbreviatingWithTildeInPath
+    }
+}
+
+/// Processes the user has already confirmed in an unsigned build's helper, so the app isn't
+/// asked about on every call. Keyed by pid plus start time, since pids are reused.
 public struct ConfirmedCallers {
     private struct Process: Hashable { let pid: pid_t, seconds: UInt64, microseconds: UInt64 }
     private var confirmed: Set<Process> = []
@@ -65,7 +83,7 @@ public struct ConfirmedCallers {
         ConfirmedCallers.process(pid).map(confirmed.contains) ?? false
     }
 
-    /// Notes the running program with this id as confirmed, and forgets those that have ended.
+    /// Marks `pid` as confirmed and drops entries for exited processes.
     public mutating func note(_ pid: pid_t) {
         confirmed = confirmed.filter { ConfirmedCallers.process($0.pid) == $0 }
         if let process = ConfirmedCallers.process(pid) { confirmed.insert(process) }
