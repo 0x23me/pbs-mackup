@@ -3,7 +3,7 @@
 # the release notes.
 #
 # Four jobs on separate runners, because anything a job's code leaves running can tamper with
-# that job's later steps. The two without secrets run on Blacksmith, the other two on GitHub:
+# that job's later steps. All run on Blacksmith (GitHub's macOS runners often stay queued):
 #
 # `tests` is test.yml; `build` waits for it to pass.
 # `client` runs third-party code (0x23me/proxmox-backup-macos with its crates and build
@@ -139,7 +139,7 @@ jobs:
   build:
     needs: [tests, client]
     # Builds for the minimum in Package.swift on any runner.
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 60
     permissions:
       contents: read
@@ -241,7 +241,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
       contents: write
