@@ -100,14 +100,30 @@ private func failure(_ work: () throws -> Void) -> String? {
     #expect(Client.pathArgument("--repository=other@pbs@example.net:store/a") == "/--repository=other@pbs@example.net:store/a")
 }
 
-/// Copy of a system binary, re-signed ad hoc (no team).
-private func adHocCopy(of program: String, in folder: URL) throws -> URL {
-    let copy = folder.appendingPathComponent((program as NSString).lastPathComponent)
+/// Sources of the small programs `adHocProgram` builds.
+private let programs = [
+    "sleep": "#include <stdlib.h>\n#include <unistd.h>\nint main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 0); return 0; }\n",
+    "cat": """
+        #include <unistd.h>
+        int main(void) {
+            char b[4096]; ssize_t n;
+            while ((n = read(0, b, sizeof b)) > 0) if (write(1, b, n) != n) return 1;
+            return n < 0;
+        }
+        """,
+]
+
+/// `sleep` or `cat`, built here and signed ad hoc (no team). Not a copy of the system binary: that
+/// is arm64e, which macOS may refuse to run once it is no longer signed by Apple.
+private func adHocProgram(_ name: String, in folder: URL) throws -> URL {
+    let program = folder.appendingPathComponent(name), source = folder.appendingPathComponent("\(name).c")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-    try FileManager.default.copyItem(atPath: program, toPath: copy.path)
-    let signed = tool("/usr/bin/codesign", ["--force", "--sign", "-", copy.path])
+    try Data(try #require(programs[name]).utf8).write(to: source)
+    let built = tool("/usr/bin/cc", ["-o", program.path, source.path])
+    try #require(built.status == 0, "\(built.output)")
+    let signed = tool("/usr/bin/codesign", ["--force", "--sign", "-", program.path])
     try #require(signed.status == 0, "\(signed.output)")
-    return copy
+    return program
 }
 
 @Test func aFileIsOnlyTheTeamsWhenItsSignatureSaysSo() throws {
@@ -121,7 +137,7 @@ private func adHocCopy(of program: String, in folder: URL) throws -> URL {
     let system = URL(fileURLWithPath: "/usr/bin/true")
     #expect(Signature.isSigned(system, as: apple))
     #expect(!Signature.isSigned(system, as: team))                          // signed by another team
-    #expect(!Signature.isSigned(try adHocCopy(of: system.path, in: folder), as: team))   // ad hoc
+    #expect(!Signature.isSigned(try adHocProgram("sleep", in: folder), as: team))    // ad hoc
     let script = folder.appendingPathComponent("script")
     try Data("#!/bin/sh\n".utf8).write(to: script)
     #expect(!Signature.isSigned(script, as: team))                          // unsigned
@@ -167,7 +183,7 @@ func theInstalledClientIsSignedByTheTeamOfTheInstalledRunTool() throws {
     #expect(!Signature.isSigned(code, as: team))
     #expect(Signature.signer(of: code) == .unknown)                         // Apple: no team, not ad hoc
 
-    let copy = try sleeping(try adHocCopy(of: "/bin/sleep", in: folder))
+    let copy = try sleeping(try adHocProgram("sleep", in: folder))
     defer { copy.terminate() }
     let copied = try #require(Signature.running(copy.processIdentifier))
     #expect(!Signature.isSigned(copied, as: team) && !Signature.isSigned(copied, as: apple))
@@ -181,7 +197,7 @@ func theInstalledClientIsSignedByTheTeamOfTheInstalledRunTool() throws {
 @Test func theOrdinaryClientMayNotLoadOtherDevelopersLibraries() throws {
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-entitled-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: folder) }
-    // The same binary signed twice under one identifier: plain, and with
+    // The same program signed twice under one identifier: plain, and with
     // disable-library-validation (as the client had up to 0.4).
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let entitlements = folder.appendingPathComponent("foreign.entitlements")
@@ -191,7 +207,7 @@ func theInstalledClientIsSignedByTheTeamOfTheInstalledRunTool() throws {
         <plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
         """.utf8).write(to: entitlements)
     func copy(in name: String, _ options: [String] = []) throws -> URL {
-        let copy = try adHocCopy(of: "/bin/sleep", in: folder.appendingPathComponent(name))
+        let copy = try adHocProgram("sleep", in: folder.appendingPathComponent(name))
         let signed = tool("/usr/bin/codesign", ["--force", "--sign", "-", "--identifier", "pbs-mackup-test-client"] + options + [copy.path])
         try #require(signed.status == 0, "\(signed.output)")
         return copy
@@ -367,7 +383,7 @@ extension PrivateHomeTests {
 
     // A process that matches its signed file runs and gets its stdin: cat, signed with the
     // required identifier.
-    let cat = try adHocCopy(of: "/bin/cat", in: home.folder.appendingPathComponent("signed"))
+    let cat = try adHocProgram("cat", in: home.folder.appendingPathComponent("signed"))
     try sign(cat)
     let passed = try Client.launch(cat, [], input: [0: Data("made it".utf8)], signedAs: named).finish()
     #expect(passed.status == 0 && String(decoding: passed.output, as: UTF8.self) == "made it")
