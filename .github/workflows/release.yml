@@ -6,10 +6,11 @@
 # that job's later steps. The two without secrets run on Blacksmith, the other two on GitHub:
 #
 # `tests` is test.yml; `build` waits for it to pass.
-# `client` runs third-party code (Homebrew packages; 0x23me/proxmox-backup-macos with its crates
-#   and build scripts). No secrets, read-only. Builds the client, checks it (built from
-#   client.commit, links only system libraries, no rpath) and hands on the binary with its
-#   SHA-256 and build info. The binary is trusted as is; nothing else from this job is.
+# `client` runs third-party code (0x23me/proxmox-backup-macos with its crates and build
+#   scripts, OpenSSL's among them). No secrets, read-only. Builds the client, checks it (built
+#   from client.commit, for the app's minimum macOS, links only system libraries, no rpath) and
+#   hands on the binary with its SHA-256 and build info. The binary is trusted as is; nothing
+#   else from this job is.
 # `build` holds the signing secrets. Runs only this repo's scripts and Swift code plus Apple's
 #   tools: installs nothing, builds no third-party code, never executes the client. Verifies the
 #   SHA-256, bundles and signs. Reads version and client commit from its own checkout. Read-only.
@@ -46,8 +47,7 @@ jobs:
       contents: read
 
   client:
-    # Homebrew's OpenSSL and zstd are linked in, built for the runner's macOS, so this must match
-    # LSMinimumSystemVersion in bundle.sh.
+    # The client's cargo.sh builds for macOS 15 on any runner; `Check the client` makes sure.
     runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 120
     permissions:
@@ -77,10 +77,6 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Install the client's build dependencies
-        run: |
-          brew install openssl@3 zstd pkgconf
-
       # Library and compiler versions vary by day and runner, so record them with the release.
       # `build` prepends the app's line.
       - name: Note what the client is built with
@@ -90,7 +86,9 @@ jobs:
             echo "for the client: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(xcodebuild -version | paste -sd' ' -)"
             rustc --version
             cargo --version
-            brew list --versions openssl@3 zstd pkgconf
+            # The OpenSSL and zstd built into the client.
+            awk -F'"' '/^name = /{name=$2} /^version = / && (name == "openssl-src" || name == "zstd-sys") {print name, $2}' \
+              proxmox-backup-macos/Cargo.lock
           } | tee client/built-with.txt
 
       - name: Build the client
@@ -119,6 +117,12 @@ jobs:
           built="$(printf '%s' "$json" | sed -n 's/.*"repoid":"\([^"]*\)".*/\1/p')"
           [ "$built" = "$PINNED" ] || {
             echo "::error::the client is built from ${built:-an unknown commit}, client.commit says $PINNED"; exit 1; }
+          # Built for no newer macOS than the app's minimum.
+          minimum="$(sed -n 's|.*<key>LSMinimumSystemVersion</key><string>\([0-9.]*\)</string>.*|\1|p' ../pbs-mackup/Scripts/bundle.sh | sort -u)"
+          built_for="$(vtool -show-build proxmox-backup-client | awk '$1 == "minos" {print $2}')"
+          [[ "$minimum" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::no single LSMinimumSystemVersion in bundle.sh: $minimum"; exit 1; }
+          [ -n "$built_for" ] && [ "$(printf '%s\n' "$built_for" "$minimum" | sort -V | tail -1)" = "$minimum" ] || {
+            echo "::error::the client is built for macOS ${built_for:-unknown}, the app's minimum is $minimum"; exit 1; }
           # Must run without Homebrew: only system libraries, no rpath.
           foreign="$(otool -L proxmox-backup-client | tail -n +2 | awk '{print $1}' | grep -v -e '^/usr/lib/' -e '^/System/' || true)"
           [ -z "$foreign" ] || { echo "::error::the client loads libraries a Mac does not have by itself: $foreign"; exit 1; }
@@ -134,7 +138,7 @@ jobs:
 
   build:
     needs: [tests, client]
-    # Same macOS as `client` (whose libraries it ships) and the tests.
+    # Builds for the minimum in Package.swift on any runner.
     runs-on: macos-26
     timeout-minutes: 60
     permissions:

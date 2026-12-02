@@ -67,7 +67,7 @@ if [ -n "$profile" ]; then
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>${version}</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
-  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
@@ -79,7 +79,7 @@ fi
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
 cp LICENSE THIRD_PARTY.md "$app/Contents/Resources/"
 
-# Minimum macOS 26: the client embeds Homebrew's OpenSSL, which is built for it.
+# Minimum macOS 15, as in Package.swift; the client is built for it too (its cargo.sh).
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -92,7 +92,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSHumanReadableCopyright</key><string>BSD-3-Clause. The client inside is AGPL-3.0, from Proxmox Backup. Not a Proxmox product.</string>
-  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>PBS Mackup records the apps that open at login with each backup and adds them back after a restore, and logs you out at the end of a restore from a backup, so that your restored home folder can take the place of this one.</string>
 </dict></plist>

@@ -244,8 +244,13 @@ public final class Runner {
     /// client binary). If it changes, folders reused from the previous backup could be wrong.
     private func settingsDigest(client: Client) -> String {
         let attributes = try? FileManager.default.attributesOfItem(atPath: client.executable.path)
-        let parts = config.sources.map(realPath) + ["--"] + Config.defaultExcludes + config.excludes
-            + ["--", client.executable.path, "\(attributes?[.size] ?? 0)", "\(attributes?[.modificationDate] ?? 0)"]
+        let size = "\(attributes?[.size] ?? 0)", modified = "\(attributes?[.modificationDate] ?? 0)"
+        // In steps: as one expression it can take the type checker longer than it allows.
+        var parts: [String] = config.sources.map(realPath)
+        parts.append("--")
+        parts += Config.defaultExcludes
+        parts += config.excludes
+        parts += ["--", client.executable.path, size, modified]
         return SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8)).hex()
     }
 
