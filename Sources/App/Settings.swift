@@ -281,10 +281,12 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func confirmCertificate() async {
+    /// The owner's yes to the certificate in the alert. It has to take the fingerprint before it
+    /// returns: the alert empties `unconfirmed` right after its button's action, ahead of any task.
+    func confirmCertificate() {
         confirmedFingerprint = unconfirmed?.fingerprint
         unconfirmed = nil
-        await testConnection()
+        Task { await testConnection() }
     }
 
     func addFolders() {
@@ -440,7 +442,7 @@ struct SettingsView: View {
         }
         .alert("This server's certificate needs your confirmation", isPresented: Binding(
             get: { model.unconfirmed != nil }, set: { if !$0 { model.unconfirmed = nil } })) {
-            Button("Trust This Server") { Task { await model.confirmCertificate() } }
+            Button("Trust This Server") { model.confirmCertificate() }
             Button("Cancel", role: .cancel) { model.unconfirmed = nil }
         } message: {
             Text("PBS Mackup cannot verify it with the certificate authorities that macOS ships with. That is so for a certificate the server made for itself, and for one from an authority of your own, even one your Keychain trusts. Compare this fingerprint with the one on the server's dashboard:\n\n\(model.unconfirmed?.fingerprint ?? "")")
