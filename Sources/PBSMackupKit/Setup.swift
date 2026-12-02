@@ -1,35 +1,34 @@
 import CryptoKit
 import Foundation
 
-/// The encryption key in the Keychain: creating, importing and the recovery copies. Only the
-/// run tool calls these, because it owns the Keychain items.
+/// The encryption key in the Keychain: create, import, export. Only the run tool calls these,
+/// since it owns the Keychain items.
 public enum KeyStore {
     public struct Status: Codable, Equatable {
         public let present: Bool
         public let fingerprint: String?
         public let created: String?
-        /// True for a key that neither the app nor the run tool put into the Keychain. A run
-        /// does not use such a key; see `Seal`.
+        /// The key wasn't stored by the app or the run tool. Runs refuse it; see `Seal`.
         public var foreign = false
     }
 
     public typealias Failure = PBSMackupKit.Failure
 
     private struct KeyFile: Decodable {
-        /// Whatever a field holds, where only its being there matters.
+        /// Decodes any value; only presence matters.
         struct Anything: Decodable { init(from decoder: Decoder) throws {} }
 
         let data: String
         let fingerprint: String?
         let created: String?
-        /// How the key is unlocked with a passphrase; null in a key file that has none.
+        /// Passphrase KDF params; null if the key has no passphrase.
         let kdf: Anything?
-        /// What the owner wrote down to remember the passphrase by, if anything.
+        /// Passphrase hint, if any.
         let hint: String?
     }
 
-    /// The key file in `data`. A typed-in paper key may still have its marker lines and the
-    /// text around them; they are taken off.
+    /// Parses a key file. Strips the BEGIN/END marker lines and surrounding text of a typed-in
+    /// paper key.
     private static func keyFile(_ data: Data) throws -> (data: Data, file: KeyFile) {
         var data = data
         let text = String(decoding: data, as: UTF8.self)
@@ -42,8 +41,7 @@ public enum KeyStore {
         return (data, file)
     }
 
-    /// Whether `data` is a key file that is locked with a passphrase; false also for what is
-    /// no key file at all.
+    /// Whether `data` is a passphrase-protected key file. False if it isn't a key file at all.
     public static func isLocked(_ data: Data) -> Bool {
         guard let file = try? keyFile(data).file else { return false }
         return file.kdf != nil
@@ -56,12 +54,10 @@ public enum KeyStore {
         return Status(present: true, fingerprint: key.fingerprint, created: key.created, foreign: !Seal.holds(key: stored))
     }
 
-    /// A file name for handing a key to the client and back, in a folder of its own that only
-    /// the owner can enter and that is removed when `body` returns. The client wants a path to
-    /// write the key to; it makes the file readable by the owner only. The folder is where
-    /// other programs of the owner are kept out as well (`Paths.guarded`), as far as this
-    /// build has such a place. A command that is killed leaves the folder behind; the next
-    /// run and the helper remove it then, see `Scratch`.
+    /// A path for exchanging a key file with the client (it only takes paths), inside a private
+    /// folder removed when `body` returns. The folder is 0700 and, where the build supports it,
+    /// also off-limits to the user's other processes (`Paths.guarded`). If the process is
+    /// killed, the next run or the helper cleans it up; see `Scratch`.
     private static func withScratchFile<T>(_ body: (URL) throws -> T) throws -> T {
         try Paths.createFolders()
         let scratch = try Scratch(.key)
@@ -69,12 +65,10 @@ public enum KeyStore {
         return try body(scratch.folder.appendingPathComponent("key"))
     }
 
-    /// Creates a key without a passphrase of its own; the Keychain protects it. Refuses when a
-    /// key exists, unless `replacing`: earlier backups can then only be read with the old key's
-    /// recovery copy. Errors never quote the client's output, which could hold key material.
-    /// The client that makes the key knows it, so a release build takes only its own
-    /// developer's client for this too, and looks at what runs before it lets it run, as
-    /// with every client (`Client.launch`).
+    /// Creates a key with no passphrase; the Keychain protects it. Throws if a key exists, unless
+    /// `replacing` (older backups then need the old key's recovery copy). Errors never include
+    /// client output, which could contain key material. The client is code-sign checked before
+    /// it runs, as in `Client.launch`, since it sees the key.
     public static func create(client: URL, replacing: Bool = false) throws -> Status {
         try create(client: client, replacing: replacing, signedAs: Client.requirement())
     }
@@ -92,10 +86,8 @@ public enum KeyStore {
         return try status()
     }
 
-    /// Stores a key file, such as the recovery copy made on another Mac. A key file that is
-    /// locked with a passphrase is refused here: the client would ask for it at every backup,
-    /// and a backup that runs by itself has nobody to ask. `importKey(_:passphrase:client:)`
-    /// takes it off first.
+    /// Stores a key file, e.g. a recovery copy from another Mac. Rejects passphrase-protected
+    /// keys, since unattended backups can't prompt; use `importKey(_:passphrase:client:)`.
     public static func importKey(_ data: Data) throws -> Status {
         let (data, file) = try keyFile(data)
         guard file.kdf == nil else {
@@ -109,13 +101,11 @@ public enum KeyStore {
         return try status()
     }
 
-    /// Stores a key file that is locked with a passphrase, as `importKey` stores one that is
-    /// not, once the client has taken the passphrase off. The Keychain protects the key from
-    /// then on. The locked file and the unlocked one pass through a folder only the owner can
-    /// enter (`withScratchFile`) and are gone when this returns. The passphrase goes to the
-    /// client on a descriptor of its own, never in its arguments or its environment, and only
-    /// once the started client has shown it is the one the app's developer signed, as with
-    /// every client (`Client.launch`). Errors never quote the client's output.
+    /// Removes the passphrase from a key file with the client, then stores it like `importKey`.
+    /// - Both key files only exist in a private scratch folder (`withScratchFile`).
+    /// - The passphrase goes to the client on its own fd, never in argv or env vars, and only
+    ///   after the client's code signature is checked (`Client.launch`).
+    /// - Errors never include client output.
     public static func importKey(_ data: Data, passphrase: String, client: URL) throws -> Status {
         try importKey(data, passphrase: passphrase, client: client, signedAs: Client.requirement())
     }
@@ -123,7 +113,7 @@ public enum KeyStore {
     static func importKey(_ data: Data, passphrase: String, client: URL, signedAs requirement: SecRequirement?) throws -> Status {
         let (data, file) = try keyFile(data)
         guard file.kdf != nil else { return try importKey(data) }
-        // The client reads the first line of the descriptor and takes nothing shorter than five bytes.
+        // The client reads only the first line from the fd and rejects anything under 5 bytes.
         guard !passphrase.contains(where: \.isNewline) else { throw Failure(description: "A passphrase is one line.") }
         let wrong = "The passphrase is wrong." + (file.hint.map { " The key file's hint: \($0)" } ?? "")
         guard passphrase.utf8.count >= 5 else { throw Failure(description: wrong) }
@@ -134,12 +124,12 @@ public enum KeyStore {
             try handle.write(contentsOf: data)
             try handle.close()
 
-            // `key change-passphrase` wants a terminal on its standard input, even when it is
-            // told where else to read the old passphrase; with `--kdf none` it asks for no new one.
+            // `key change-passphrase` requires a tty on stdin even when the old passphrase comes
+            // from an fd. With `--kdf none` it doesn't prompt for a new one.
             let child = try Client.launch(client, ["key", "change-passphrase", path.path, "--kdf", "none"],
                                           adding: ["PBS_ENCRYPTION_PASSWORD_FD": "3"], input: [3: Data((passphrase + "\n").utf8)],
                                           mergingErrors: true, terminal: true, signedAs: requirement)
-            // Should it ever wait for the terminal after all, nobody would type there.
+            // If it ever does prompt on the tty, nobody will answer; don't hang forever.
             DispatchQueue.global().asyncAfter(deadline: .now() + 120) { child.signal(SIGKILL) }
             let result = child.finish()
             guard result.status == 0 else {
@@ -156,9 +146,8 @@ public enum KeyStore {
         return try importKey(unlocked)
     }
 
-    /// Writes the recovery copy: the key file itself, readable by the owner only from the
-    /// moment it exists. It is written under another name beside `url` and then moved there,
-    /// which replaces an earlier file in one step.
+    /// Writes the recovery copy (the key file), mode 0600 from creation. Written to a temp file
+    /// next to `url` and renamed, so an existing file is replaced atomically.
     public static func export(to url: URL) throws {
         guard let key = try Keychain.get(.encryptionKey) else { throw Failure(description: "There is no encryption key yet.") }
         let scratch = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent)-\(UUID().uuidString)")
@@ -168,7 +157,7 @@ public enum KeyStore {
             let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             try file.write(contentsOf: key)
             try file.close()
-            // Not replaceItemAt: that keeps metadata of the file it replaces, and so its permissions.
+            // Not replaceItemAt: it keeps the old file's metadata, including its permissions.
             guard rename(scratch.path, url.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
             unlink(scratch.path)
@@ -176,10 +165,8 @@ public enum KeyStore {
         }
     }
 
-    /// The key as text to print and keep on paper, in the form `proxmox-backup-client key
-    /// paperkey` prints it: the key file between two marker lines. Typed back into a file, with
-    /// or without the markers' surroundings, it is the recovery copy. (The client's own command
-    /// needs the `qrencode` program, so the text is made here.)
+    /// Printable paper key, in the format of `proxmox-backup-client key paperkey`: the key file
+    /// between BEGIN/END markers. Built here because the client's command needs `qrencode`.
     public static func paperKey(subject: String) throws -> String {
         guard let key = try Keychain.get(.encryptionKey), let status = try? status() else {
             throw Failure(description: "There is no encryption key yet.")
@@ -200,21 +187,21 @@ public enum KeyStore {
     }
 }
 
-/// The certificate a server presents, to show its fingerprint when the client would not take
-/// it without one.
+/// Fetches a server's TLS certificate, to show its fingerprint when the client won't trust it
+/// on its own.
 public enum ServerCertificate {
     public struct Info: Codable, Equatable {
-        /// SHA-256 of the certificate, as the client and the PBS dashboard show it.
+        /// SHA-256, formatted as the client and the PBS dashboard show it.
         public let fingerprint: String
-        /// Whether the client accepts the certificate without being given its fingerprint.
+        /// Whether the client trusts it without a pinned fingerprint.
         public let trusted: Bool
     }
 
-    /// The roots the client trusts: the ones macOS ships as a file, the only ones `Client` lets
-    /// the client's OpenSSL see. A root the owner added to the Keychain is not among them.
+    /// The only roots the client's OpenSSL sees (`Client` restricts it to this file). Roots
+    /// added to the Keychain are not included.
     public static let roots = "/etc/ssl/cert.pem"
 
-    /// The certificates in a PEM file; none when it cannot be read.
+    /// Empty if the file can't be read.
     static func certificates(inPEMFile path: String) -> [SecCertificate] {
         guard let file = FileManager.default.contents(atPath: path) else { return [] }
         return String(decoding: file, as: UTF8.self).components(separatedBy: "-----BEGIN CERTIFICATE-----").dropFirst().compactMap { block in
@@ -224,12 +211,10 @@ public enum ServerCertificate {
         }
     }
 
-    /// Whether the client will take the chain in `trust` as it is. It is judged the way the
-    /// client's OpenSSL judges it: by the roots in the file alone, for the name the server was
-    /// asked under, and without fetching a certificate the server did not send. macOS by
-    /// itself also counts a root the owner added to the Keychain, which the client never sees;
-    /// such a certificate has to be confirmed by its fingerprint. So has every certificate
-    /// when the file cannot be read.
+    /// Whether the client will accept this chain. Mimics the client's OpenSSL: only roots from
+    /// the file, the requested hostname, no fetching of missing intermediates. Plain macOS
+    /// evaluation would also trust Keychain-added roots, which the client never sees; those
+    /// need a pinned fingerprint. So does everything if the roots file can't be read.
     static func accepted(_ trust: SecTrust, roots: String = ServerCertificate.roots) -> Bool {
         let anchors = certificates(inPEMFile: roots)
         guard !anchors.isEmpty,
@@ -249,11 +234,11 @@ public enum ServerCertificate {
                 info = Info(fingerprint: digest.hex(separator: ":"),
                             trusted: ServerCertificate.accepted(trust))
             }
-            completionHandler(.cancelAuthenticationChallenge, nil)     // only looking, never sending anything
+            completionHandler(.cancelAuthenticationChallenge, nil)     // inspect only, never send a request
         }
     }
 
-    /// Nil when the server cannot be reached.
+    /// Nil if the server can't be reached.
     public static func fetch(host: String, port: Int) async -> Info? {
         guard let url = URL(string: "https://\(host.contains(":") ? "[\(host)]" : host):\(port)/") else { return nil }
         let probe = Probe()
@@ -267,10 +252,9 @@ public enum ServerCertificate {
 }
 
 public enum FullDiskAccess {
-    /// Whether this process may read everything in the home folder, which mounting an APFS
-    /// snapshot also depends on. The permission databases are the usual thing to try: they
-    /// can be opened with Full Disk Access only. The one of the whole Mac is on every Mac; the
-    /// user's own is not there on newer versions of macOS (not on 27).
+    /// Whether this process has Full Disk Access (also needed to mount APFS snapshots).
+    /// Probes the TCC databases, which only open with FDA. The system one always exists; the
+    /// per-user one is gone on newer macOS (e.g. 27).
     public static var granted: Bool {
         let databases = ["/Library/Application Support/com.apple.TCC/TCC.db",
                          Paths.home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db").path]

@@ -1,13 +1,11 @@
 import Foundation
 import PBSMackupKit
 
-/// The app asks pbs-mackup-run for everything that needs the token or the key: the run tool owns
-/// the Keychain items, so the app itself never reads them. It asks over the connection of the
-/// helper job, where macOS checks both ends by their signature: the run tool takes messages only
-/// from this app, and the app talks only to its own developer's run tool.
+/// Anything that needs the token or the key goes through pbs-mackup-run, which owns the Keychain
+/// items; the app never reads them. Calls go over the helper job's XPC connection, where macOS
+/// checks both ends' code signatures.
 enum RunTool {
-    /// Has the run tool do `arguments`, one of its commands, optionally with data in the place
-    /// of its standard input, and returns what it made. Throws with its error when it fails.
+    /// Runs one run-tool command, with `input` as its stdin, and returns its output.
     static func call(_ arguments: [String], input: Data? = nil) async throws -> Data {
         #if DEBUG
         try await start(arguments, input: input)
@@ -20,7 +18,7 @@ enum RunTool {
         try JSONDecoder.iso8601.decode(type, from: try await call(arguments, input: input))
     }
 
-    /// Resumes whoever waits for the run tool, once: an answer and the end of the connection can both arrive.
+    /// Resumes the continuation at most once: both a reply and the connection error can arrive.
     private final class Answer: @unchecked Sendable {
         private var waiting: CheckedContinuation<Data, Error>?
         private let lock = NSLock()
@@ -61,17 +59,16 @@ enum RunTool {
         }
     }
 
-    /// A development build has no helper job: it starts the run tool as a program, and says so
-    /// that the tool does not ask to confirm what the app asks for. Only a development build of
-    /// the tool listens to that.
+    /// Debug builds have no helper job, so they launch the run tool directly. `PBS_MACKUP_APP`
+    /// tells it to skip its confirmation prompt; only a debug build of the tool honours it.
     private static func start(_ arguments: [String], input: Data?) async throws -> Data {
         guard let tool = Bundle.main.url(forAuxiliaryExecutable: "pbs-mackup-run") else {
             throw Failure(description: "pbs-mackup-run is missing from the app.")
         }
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                // Not with `Process`: that would hand over a path from the Backups window with
-                // its accents written another way, and the client would not find it.
+                // Not `Process`: it would re-normalize accented paths from the Backups window,
+                // and the client would no longer find them.
                 do {
                     let environment = ProcessInfo.processInfo.environment.merging(["PBS_MACKUP_APP": "1"]) { $1 }
                     let result = try Child(tool, arguments, environment: environment, input: input.map { [0: $0] } ?? [:]).finish()

@@ -2,20 +2,18 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// After a backup, a few files are restored from the new snapshot and compared with what was
-/// backed up: the proof, on every run, that what the client wrote can be read back.
+/// After each backup, restores a few files from the new snapshot and compares them with the
+/// originals, proving the snapshot can actually be read back.
 public enum SampleCheck {
-    /// Attributes macOS manages itself and does not let a restore set.
+    /// xattrs macOS manages itself; a restore can't set them.
     static let unrestorableAttributes: Set<String> = ["com.apple.macl", "com.apple.provenance"]
-    /// Flags the system sets on its own: compressed (a restored file is stored uncompressed) and tracked.
+    /// Flags the system sets itself: compressed (restored files are written uncompressed) and tracked.
     static let systemFlags: UInt32 = UInt32(UF_COMPRESSED) | UInt32(UF_TRACKED)
     static let timeMachineExclusion = "com.apple.metadata:com_apple_backup_excludeItem"
 
-    /// Picks up to `count` regular files below `root`, at most `maxBytes` together, by walking
-    /// down random folders, and prefers the most recently modified of what it found. Skips what
-    /// the backup leaves out: the default exclusions and the owner's own (`excludes`),
-    /// placeholders, anything excluded from Time Machine, other volumes mounted in the folder,
-    /// and files that cannot be opened.
+    /// Picks up to `count` regular files under `root` (`maxBytes` total) via random walks,
+    /// preferring the most recently modified. Skips whatever the backup skips: default and user
+    /// excludes, dataless placeholders, Time Machine exclusions, other volumes, unopenable files.
     public static func pick(in root: URL, count: Int, maxBytes: Int64, excludes: [String] = []) -> [String] {
         let rules = Config.defaultExcludes + excludes
         var top = stat()
@@ -27,11 +25,11 @@ public enum SampleCheck {
                 let folder = relative.reduce(root) { $0.appendingPathComponent($1) }
                 guard let name = (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.randomElement() else { break }
                 relative.append(name)
-                // Judged at every step down, so a rule for a folder also covers what is in it.
+                // Checked at every level, so a rule excluding a folder covers its contents.
                 let below = relative.joined(separator: "/")
                 if rules.contains(where: { LeaveOut.matches($0, relative: below) }) { break }
-                // At the top the client keeps the rules it was given under this name and never
-                // reads a file called so.
+                // The client stores its CLI excludes under this name at the root and never backs
+                // up a real file of that name.
                 if below == ".pxarexclude-cli" { break }
                 let path = folder.appendingPathComponent(name).path
                 var info = stat()
@@ -40,7 +38,7 @@ public enum SampleCheck {
                 if info.st_mode & S_IFMT == S_IFDIR { continue }
                 if info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes {
                     let file = open(path, O_RDONLY)
-                    guard file >= 0 else { break }      // the backup left it out with a warning
+                    guard file >= 0 else { break }      // the backup skips it with a warning
                     close(file)
                     found[relative.joined(separator: "/")] = (info.st_size, info.st_mtimespec)
                 }
@@ -57,14 +55,12 @@ public enum SampleCheck {
         return picked
     }
 
-    /// Whether the picker can go by `rule`: whether `LeaveOut.matches` leaves out at least what
-    /// the client leaves out for it. Not so for `**`, which it judges loosely; for `[…]`, which
-    /// the client reads its own way; and for a rule the client tidies up before it uses it
-    /// (`./name`, `a//b`, `..`). A rule that starts with `!` only ever keeps more in the
-    /// backup, which does the picker no harm.
+    /// Whether `LeaveOut.matches` excludes at least what the client excludes for `rule`.
+    /// Not for `**` (matched loosely), `[…]` (client-specific syntax), or rules the client
+    /// normalizes first (`./name`, `a//b`, `..`). `!` rules only include more, which is harmless.
     static func canJudge(_ rule: String) -> Bool {
         if rule.hasPrefix("!") { return true }
-        // A character after a backslash stands for itself, whatever it is.
+        // A backslash-escaped character is literal.
         var plain = "", escaped = false
         for character in rule {
             if escaped { plain.append("x"); escaped = false }
@@ -76,39 +72,36 @@ public enum SampleCheck {
             && !parts.contains(".") && !parts.contains("..") && !parts.dropFirst().dropLast().contains("")
     }
 
-    /// Whether the snapshot may rightly lack a picked file although no rule the picker knows
-    /// leaves it out. That is so below a folder with rules of its own (a `.pxarexclude` file,
-    /// which the client obeys), and, when the live folders were read (`liveSince` is when the
-    /// run began), for a file that came since or lies in a folder that did: the client may have
-    /// been there before it.
+    /// Whether the snapshot may legitimately lack a picked file that no known rule excludes:
+    /// - below a folder with a `.pxarexclude` file, which the client obeys;
+    /// - when live folders were read (`liveSince` = run start), if the file or a parent folder
+    ///   appeared after the start; the client may have passed that spot earlier.
     static func mayBeAbsent(_ relative: String, in root: URL, liveSince start: Date?) -> Bool {
         func isSince(_ time: timespec) -> Bool {
             start.map { Double(time.tv_sec) + Double(time.tv_nsec) / 1e9 >= $0.timeIntervalSince1970 } ?? false
         }
         var item = root, info = stat()
-        // Whether something came into the folder at hand, or left it.
+        // Whether an entry was added to or removed from the current folder since the start.
         var folderChanged = lstat(root.path, &info) == 0 && isSince(info.st_mtimespec)
         for name in relative.split(separator: "/") {
             if FileManager.default.fileExists(atPath: item.appendingPathComponent(".pxarexclude").path) { return true }
             item.appendPathComponent(String(name))
-            guard lstat(item.path, &info) == 0 else { return start != nil }     // and gone again
-            // Made, moved here or renamed: that sets the change time of the item, also when
-            // it keeps an old modification date, and the modification date of its folder.
+            guard lstat(item.path, &info) == 0 else { return start != nil }     // deleted since
+            // Creating, moving or renaming an item bumps its ctime (even if mtime stays old)
+            // and its parent folder's mtime.
             if folderChanged && isSince(info.st_ctimespec) { return true }
             folderChanged = isSince(info.st_mtimespec)
         }
         return false
     }
 
-    /// Restores a picked file into `target`, where it appears under its own name. `extract`
-    /// restores one path of the archive into a folder, as `catalog extract` does.
+    /// Restores a picked file into `target` under its own name. `extract` restores one archive
+    /// path into a folder, like `catalog extract`.
     ///
-    /// A file with more than one name is stored once, under the name the backup came to first;
-    /// each later name is stored as a link to that path, which the client can only make once
-    /// that name is restored into the same folder as well. So when such a file cannot be
-    /// restored on its own, its other names in the folder the link points into are restored
-    /// first, each where it lies in the archive, and then the file once more. What is compared
-    /// afterwards is the content stored under the first name, which is this file's content too.
+    /// Hard links: pxar stores the data once under the first name seen; later names are links to
+    /// that path, which the client can only create once the target is restored too. So if the
+    /// file fails alone, restore its sibling names in the link's target folder first, then retry.
+    /// The content compared is the first name's, which is the same data.
     static func restore(_ relative: String, in folder: URL, into target: URL,
                         extract: (_ path: String, _ into: URL) throws -> Void) throws {
         do {
@@ -117,8 +110,7 @@ public enum SampleCheck {
             var file = stat()
             guard !Client.isMissingPath(failure), lstat(folder.appendingPathComponent(relative).path, &file) == 0,
                   file.st_mode & S_IFMT == S_IFREG, file.st_nlink > 1 else { throw failure }
-            // The client names the folder of the first name when it cannot open it; a first name
-            // at the top of the archive has no folder to name.
+            // The client's error names the link target's folder; none if it's at the archive root.
             let linked = hardLinkFolder(in: "\(failure)") ?? ""
             let place = linked.isEmpty ? folder : folder.appendingPathComponent(linked)
             let names = ((try? FileManager.default.contentsOfDirectory(atPath: place.path)) ?? [])
@@ -135,17 +127,15 @@ public enum SampleCheck {
                     try extract(relative, target)
                     return
                 } catch {
-                    continue        // not the name the link points to, or not restorable either
+                    continue        // not the link target, or not restorable either
                 }
             }
             throw failure
         }
     }
 
-    /// The folder a hard link points into, from the client's words when it cannot open it:
-    /// `failed to open hardlink target directory "<folder>"`, the folder written as Rust writes
-    /// a path, with `\"`, `\\`, `\'`, `\n`, `\u{308}`, `\xff` and the like. Nil when the words
-    /// are not there.
+    /// Parses the folder out of `failed to open hardlink target directory "<folder>"`, unescaping
+    /// Rust's Debug path format (`\"`, `\\`, `\'`, `\n`, `\u{308}`, `\xff`, ...). Nil if absent.
     static func hardLinkFolder(in message: String) -> String? {
         guard let start = message.range(of: "failed to open hardlink target directory \"") else { return nil }
         var scalars = message[start.upperBound...].unicodeScalars.makeIterator()
@@ -184,7 +174,7 @@ public enum SampleCheck {
         return nil
     }
 
-    /// What differs between a file and its restored copy, in words; empty when nothing does.
+    /// Human-readable list of what differs between a file and its restored copy.
     public static func differences(original: URL, restored: URL) -> [String] {
         guard let a = Fingerprint(original), let b = Fingerprint(restored) else { return ["cannot be read"] }
         var differences: [String] = []
@@ -227,7 +217,7 @@ public enum SampleCheck {
                 let used = listxattr(url.path, &names, length, XATTR_NOFOLLOW)
                 for name in names.prefix(max(used, 0)).split(separator: 0).map({ String(cString: Array($0) + [0]) })
                 where !SampleCheck.unrestorableAttributes.contains(name) {
-                    // Hashed in pieces: a resource fork can be large and is read by position.
+                    // Hashed in chunks: resource forks can be large and support offset reads.
                     var hash = SHA256(), offset = 0
                     var piece = [UInt8](repeating: 0, count: 1 << 20)
                     let total = getxattr(url.path, name, nil, 0, 0, XATTR_NOFOLLOW)

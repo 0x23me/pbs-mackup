@@ -1,36 +1,33 @@
 import Darwin
 import Foundation
 
-/// A program this one started, with `posix_spawn`. Not with Foundation's `Process`, for two
-/// reasons. `Process` rewrites every argument into the form Foundation uses for file names, in
-/// which an accent is a character of its own after its letter, and the client compares names
-/// byte by byte. And `Process` can hand a program data on its standard input only.
+/// A child process started with `posix_spawn` rather than Foundation's `Process`, because:
+/// - `Process` converts argv to decomposed (NFD) Unicode, but the client compares names byte for
+///   byte.
+/// - `Process` can only pass data on stdin; here the child can get data on extra fds.
 ///
-/// Here arguments and environment arrive as they are given, byte for byte, and the program
-/// can be given data on further descriptors. Of this program's other open descriptors, of the
-/// signals it ignores and of those it blocks, the child gets none.
+/// argv and env vars are passed byte for byte. The child inherits none of our other open fds and
+/// none of our ignored or blocked signals.
 public final class Child {
     public let pid: pid_t
-    /// What the program writes to its standard output, and with `mergingErrors` also what it
-    /// writes to its standard error, in the order it writes them.
+    /// stdout, plus stderr with `mergingErrors`, in the order written.
     public let output: FileHandle
-    /// What the program writes to its standard error; nil with `mergingErrors`.
+    /// stderr; nil with `mergingErrors`.
     public let errors: FileHandle?
-    /// This side's ends of the input pipes, and what is still to be written to each.
+    /// Our ends of the input pipes, with the data still to write to each.
     private var inputs: [(descriptor: Int32, data: Data)]
-    /// This side of the terminal that is the program's standard input, with `terminal`.
+    /// Our side (primary) of the pty used as the child's stdin, with `terminal`.
     private let terminal: Int32?
     private var status: Int32?
     private let lock = NSLock()
 
-    /// Starts `executable`. Without an `environment` the program gets this one's. `input` is
-    /// what it finds to read on its descriptors, by number; 0 is standard input, which is
-    /// empty when nothing is given for it. With `sendingInput: false` nothing is written until
-    /// `sendInput` is called, and a program that reads its input waits for that. With
-    /// `terminal` the standard input is a terminal that nobody types into, for a program that
-    /// wants one before it reads what it is given on another descriptor. With `suspended` the
-    /// program is there but does not run, not one instruction of it, until `resume` is called:
-    /// for a program that is to be looked at before it does anything.
+    /// Starts `executable`, with our env vars unless `environment` is given.
+    /// - `input`: data to feed the child, keyed by fd. 0 is stdin, which is /dev/null if absent.
+    /// - `sendingInput: false`: nothing is written until `sendInput()`.
+    /// - `terminal`: stdin is an idle pty, for programs that insist on a tty before reading
+    ///   their real input from another fd.
+    /// - `suspended`: the child executes no instruction until `resume()`, so it can be inspected
+    ///   first.
     public init(_ executable: URL, _ arguments: [String], environment: [String: String]? = nil,
                 input: [Int32: Data] = [:], mergingErrors: Bool = false, sendingInput: Bool = true,
                 terminal: Bool = false, suspended: Bool = false) throws {
@@ -49,18 +46,17 @@ public final class Child {
                 if primary >= 0 { close(primary) }
             }
         }
-        /// Makes a pipe, puts the child's end at `numbers` there and returns this side's end.
+        /// Makes a pipe, maps the child's end to fds `numbers` and returns our end.
         func pipe(childReads: Bool, at numbers: [Int32]) throws -> Int32 {
             var ends: [Int32] = [0, 0]
             guard Darwin.pipe(&ends) == 0 else { throw Child.failure(executable, errno) }
             let own = ends[childReads ? 1 : 0]
             mine.append(own)
             _ = fcntl(own, F_SETFD, FD_CLOEXEC)
-            // Writing to a program that has ended fails with an error, not with a signal that
-            // would end this one.
+            // Writing to an exited child returns EPIPE instead of killing us with SIGPIPE.
             if childReads { _ = fcntl(own, F_SETNOSIGPIPE, 1) }
-            // The child's end moves above every number that is given out, so that putting one
-            // descriptor in its place never takes away another that is still to be placed.
+            // Move the child's end above every target fd, so one dup2 can't clobber an fd that
+            // another dup2 still needs.
             let end = fcntl(ends[childReads ? 0 : 1], F_DUPFD_CLOEXEC, max(3, (input.keys.max() ?? 0) + 1))
             close(ends[childReads ? 0 : 1])
             guard end >= 0 else { throw Child.failure(executable, errno) }
@@ -69,7 +65,7 @@ public final class Child {
             return own
         }
         if terminal {
-            // This side stays open until the program is forgotten: without it, its side is no terminal.
+            // Keep the primary open for the child's lifetime; closing it kills the pty.
             primary = posix_openpt(O_RDWR | O_NOCTTY)
             guard primary >= 0 else { throw Child.failure(executable, errno) }
             _ = fcntl(primary, F_SETFD, FD_CLOEXEC)
@@ -85,10 +81,9 @@ public final class Child {
         let out = try pipe(childReads: false, at: mergingErrors ? [1, 2] : [1])
         let err = mergingErrors ? nil : try pipe(childReads: false, at: [2])
 
-        // Whatever else is open here is closed in the child. Every signal does there what it
-        // does by default and none is blocked: this program may ignore the very signal a child
-        // is to be stopped with. And the child is a process group of its own, as with
-        // `Process`: Control-C in a terminal reaches this program alone, which stops its child.
+        // Close all other fds in the child, and reset every signal to default and unblocked: we
+        // may ignore the very signal used to stop the child. Own process group, as with
+        // `Process`, so Ctrl-C in a terminal reaches only us, and we stop the child.
         var attributes: posix_spawnattr_t?
         posix_spawnattr_init(&attributes)
         defer { posix_spawnattr_destroy(&attributes) }
@@ -98,13 +93,12 @@ public final class Child {
         posix_spawnattr_setsigdefault(&attributes, &all)
         posix_spawnattr_setsigmask(&attributes, &none)
         posix_spawnattr_setpgroup(&attributes, 0)
-        // A program that starts suspended does not stay behind when this one ends before it
-        // lets it run: a stopped process group whose parent is gone is sent the hang-up signal
-        // by macOS, which ends the program.
+        // A suspended child doesn't outlive us if we exit before resuming it: macOS sends SIGHUP
+        // to an orphaned, stopped process group.
         posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
                                                     | POSIX_SPAWN_SETPGROUP | (suspended ? POSIX_SPAWN_START_SUSPENDED : 0)))
 
-        // The bytes of the strings as they are: no form of writing an accent is turned into another.
+        // Raw UTF-8 bytes, no Unicode normalization.
         let argv: [UnsafeMutablePointer<CChar>?] = ([executable.path] + arguments).map { strdup($0) } + [nil]
         let envp: [UnsafeMutablePointer<CChar>?] = (environment ?? ProcessInfo.processInfo.environment)
             .map { strdup("\($0.key)=\($0.value)") } + [nil]
@@ -130,10 +124,10 @@ public final class Child {
         if let terminal { close(terminal) }
     }
 
-    /// Writes each input and closes its descriptor.
+    /// Writes each input, then closes its fd.
     public func sendInput() { endInput(writing: true) }
 
-    /// Closes the descriptors of the input without writing it: the program finds each of them empty.
+    /// Closes the input fds without writing; the child reads EOF.
     public func closeInput() { endInput(writing: false) }
 
     private func endInput(writing: Bool) {
@@ -143,16 +137,15 @@ public final class Child {
         lock.unlock()
         for (descriptor, data) in pending {
             guard writing, !data.isEmpty else { close(descriptor); continue }
-            // Each on a thread of its own: a program that writes before it reads would wait for
-            // this side to read, while this side waited for it to read. Not a dispatch queue, whose
-            // threads may all be taken by callers that wait for this very write.
+            // One thread per fd: if the child writes before reading, a blocking write here would
+            // deadlock. Not a dispatch queue, whose threads may all be blocked on this write.
             Thread {
                 data.withUnsafeBytes { bytes in
                     var sent = 0
                     while sent < bytes.count {
                         let count = write(descriptor, bytes.baseAddress! + sent, bytes.count - sent)
                         if count < 0 && errno == EINTR { continue }
-                        // A program that ended, or closed the descriptor, without reading it all.
+                        // Child exited or closed the fd before reading everything.
                         guard count > 0 else { break }
                         sent += count
                     }
@@ -162,45 +155,42 @@ public final class Child {
         }
     }
 
-    /// The status the program ended with, or nil while it runs. Called with the lock held.
-    /// Only here does the system get to forget a program that has ended and give its process
-    /// id to another: as long as `status` is nil, `pid` is this program.
+    /// Exit status, or nil while running. Call with the lock held.
+    /// This is the only place the child is reaped, so while `status` is nil `pid` can't have been
+    /// reused by another process.
     private func ended(wait options: Int32) -> Int32? {
         if let status { return status }
         var raw: Int32 = 0
         var result = waitpid(pid, &raw, options)
         while result < 0 && errno == EINTR { result = waitpid(pid, &raw, options) }
         if result == 0 { return nil }
-        // What `Process.terminationStatus` gave: the exit status, or the number of the signal
-        // that ended the program, which is never 0.
+        // Same as `Process.terminationStatus`: the exit code, or the (nonzero) signal number.
         let signal = raw & 0x7f
         status = result < 0 ? -1 : signal == 0 ? (raw >> 8) & 0xff : signal
         return status
     }
 
-    /// False once the program has ended.
     public var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return ended(wait: WNOHANG) == nil
     }
 
-    /// Sends the program a signal, unless it has ended.
+    /// Sends a signal, unless the child has exited (its pid may be reused).
     public func signal(_ number: Int32) {
         lock.lock(); defer { lock.unlock() }
         if ended(wait: WNOHANG) == nil { kill(pid, number) }
     }
 
-    /// Lets a program run that was started with `suspended`, and waits until it does: until it
-    /// has run some of its own code, or has ended. False when it still has not after `seconds`,
-    /// not counting time the Mac sleeps. That has happened, once in many starts: the program
-    /// was let run and never began, at its first instruction for minutes, and another SIGCONT
-    /// did not change that. Such a program has done nothing, and can be ended and started again.
+    /// Resumes a `suspended` child and waits until it has run user code or exited. Returns false
+    /// if that hasn't happened after `seconds` (excluding sleep). Rarely, a resumed child stays
+    /// stuck at its first instruction for minutes, even after more SIGCONTs; it has done nothing
+    /// yet, so the caller can kill it and start again.
     @discardableResult
     public func resume(within seconds: Double = 10) -> Bool {
         let deadline = DispatchTime.now() + seconds
         var tick = 0
         while true {
-            // Again every tenth of a second, for a SIGCONT that went missing: harmless to one that runs.
+            // Resend every 100 ms in case one got lost; harmless to a running process.
             if tick % 100 == 0 { signal(SIGCONT) }
             if hasRun { return true }
             if DispatchTime.now() >= deadline { return false }
@@ -209,8 +199,8 @@ public final class Child {
         }
     }
 
-    /// Whether the program has run some of its own code, or has ended. One started `suspended`
-    /// has not, until it is let run: until then it has spent no time at all outside the system.
+    /// Whether the child has run user code or exited. A `suspended` child has zero user CPU time
+    /// until resumed.
     public var hasRun: Bool {
         lock.lock(); defer { lock.unlock() }
         if ended(wait: WNOHANG) != nil { return true }
@@ -221,37 +211,34 @@ public final class Child {
         return found == 0 && usage.ri_user_time > 0
     }
 
-    /// Asks the program to stop, as Control-C does.
     public func interrupt() { signal(SIGINT) }
 
-    /// Waits until the program has ended and returns its exit status; when a signal ended it,
-    /// the number of the signal. So 0 only for a program that ended well.
+    /// Waits for exit and returns the exit code, or the signal number if killed by a signal.
+    /// 0 only on success.
     @discardableResult
     public func wait() -> Int32 {
-        // Waits without the lock, so that `signal` can be called meanwhile, and without
-        // letting the system forget the program, which is done with the lock in `ended`.
+        // Wait without the lock so `signal` still works, and with WNOWAIT so the child is only
+        // reaped in `ended`, under the lock.
         var information = siginfo_t()
         while waitid(P_PID, id_t(pid), &information, WEXITED | WNOWAIT) != 0 && errno == EINTR {}
         lock.lock(); defer { lock.unlock() }
         return ended(wait: 0) ?? -1
     }
 
-    /// Reads all the program writes, waits until it has ended and returns its exit status as
-    /// `wait` does. Its standard error is read on another queue: a program that fills one
-    /// pipe while this side reads the other would wait for ever.
+    /// Reads all output, waits for exit and returns the status as `wait` does. stderr is read on
+    /// a separate thread, or a child filling one pipe while we read the other would deadlock.
     public func finish() -> (status: Int32, output: Data, errors: Data) {
         var data = Data()
         let result = finish { data.append($0) }
         return (result.status, data, result.errors)
     }
 
-    /// As `finish`, but what the program writes to its standard output is handed to `take` as
-    /// it arrives, a piece at a time, instead of being kept: for a program that writes a lot.
+    /// Like `finish()`, but streams stdout to `take` in chunks instead of buffering it.
     public func finish(output take: (Data) -> Void) -> (status: Int32, errors: Data) {
         var complaints = Data()
-        // A thread of its own, not a block for a dispatch queue: this one waits in `read` for as long as
-        // the program lives, and when the queues' threads are all taken by callers that wait too (the
-        // tests of a machine with few cores) the block is never started and `finish` never returns.
+        // A dedicated thread, not a dispatch queue: the read blocks for the child's lifetime, and
+        // if all queue threads are blocked by waiting callers (tests on few-core machines) the
+        // block never starts and `finish` hangs.
         let done = DispatchSemaphore(value: 0)
         if let errors {
             let reader = Thread { complaints = errors.readDataToEndOfFile(); done.signal() }

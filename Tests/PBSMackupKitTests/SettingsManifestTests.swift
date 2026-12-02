@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// The settings manifest a run records with every backup: what a newer version adds is ignored,
-// and a section that could not be read keeps its reason.
+// The settings manifest uploaded with each backup: unknown fields from newer versions are ignored,
+// and a section that couldn't be read keeps its reason.
 
 @Test func aManifestFromANewerVersionOpensWithTheSectionsThisOneKnows() throws {
     let newer = #"""
@@ -40,8 +40,7 @@ import Testing
 }
 
 extension PrivateHomeTests {
-    /// A snapshot with a settings manifest: its archives stay the folders alone, and the manifest
-    /// is fetched by itself with `restore <snapshot> settings.conf -`.
+    /// The manifest isn't listed as an archive; it's fetched via `restore <snapshot> settings.conf -`.
     @Test func theManifestIsFetchedAloneAndIsNoArchive() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-manifest-\(UUID().uuidString)")
         setenv("PBS_MACKUP_HOME", home.path, 1)
@@ -72,7 +71,7 @@ extension PrivateHomeTests {
         #expect(manifest.loginItems.items == [LoginItem(name: "Raycast", bundleID: nil, path: "/Applications/Raycast.app")])
         let arguments = try String(contentsOf: home.appendingPathComponent("arguments"), encoding: .utf8).split(separator: "\n")
         #expect(arguments.prefix(4) == ["restore", "host/test-mac/1970-01-01T00:00:01Z", "settings.conf", "-"])
-        // Nothing else passes for a name; the manifest isn't one of the folders.
+        // Rejects a malformed snapshot name; the manifest isn't accepted as a folder archive.
         #expect(throws: Client.Failure.self) { try client.settings(snapshot: "host/test-mac/now") }
         #expect(throws: Client.Failure.self) { try Client.check(archives: ["settings.json"]) }
     }
@@ -82,7 +81,7 @@ extension PrivateHomeTests {
     let before = #"{"repository":"u@pbs!t@host:store","namespace":"mac","backupID":"my-mac","sources":["/Users/me"],"excludes":[],"frozenSnapshot":"whenPermitted"}"#
     var config = try JSONDecoder().decode(Config.self, from: Data(before.utf8))
     #expect(!config.macSettingsOn)
-    // Off is not written, so the digest the seal holds for such a configuration stays the same.
+    // Off isn't encoded, so configs from before the option keep the same seal digest.
     let digest = Seal.digest(of: config)
     config.macSettings = nil
     #expect(Seal.digest(of: config) == digest)

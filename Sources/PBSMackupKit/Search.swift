@@ -1,8 +1,7 @@
 import Foundation
 
-/// The names of everything in one snapshot, to search by name without asking the server on
-/// every keystroke. Built once per snapshot from the client's recursive listing and kept in
-/// the cache; snapshots do not change.
+/// Every path in one snapshot, for local name search without a server round trip per keystroke.
+/// Built once per snapshot from the client's recursive listing; snapshots are immutable.
 public struct SnapshotIndex: Sendable {
     public struct Item: Codable, Equatable, Sendable {
         public let archive: String
@@ -17,7 +16,7 @@ public struct SnapshotIndex: Sendable {
     }
 
     public let items: [Item]
-    /// The paths without case and accents, as bytes, and where the name starts in each.
+    /// Paths folded by `fold`, as UTF-8, and the offset of the last component in each.
     private let folded: [[UInt8]]
     private let nameStart: [Int]
 
@@ -31,17 +30,16 @@ public struct SnapshotIndex: Sendable {
         self.init(items: try JSONDecoder().decode([Item].self, from: Data(contentsOf: file)))
     }
 
-    /// Lower case, no accents, one form for composed and decomposed letters.
+    /// Case-, diacritic- and width-insensitive form as UTF-8.
     static func fold(_ text: String) -> [UInt8] {
         Array(text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil).utf8)
     }
 
-    /// The items that match every word of `query`, best first, and how many matched in all.
+    /// Items matching every word of `query`, best first (up to `limit`), plus the total count.
     ///
-    /// A word matches when the name contains it, when the folders above contain it, or when the
-    /// name has its letters in that order with little in between ("invpdf" finds
-    /// "Invoice 2026.pdf"). Names that start with the word come first, then names where it
-    /// starts a part, then the rest; among equals the shorter path wins.
+    /// A word matches if the name contains it, a parent folder contains it, or the name has its
+    /// letters in order with few gaps ("invpdf" finds "Invoice 2026.pdf"). Ranking: name prefix,
+    /// then word-start match, then the rest; ties go to the shorter path.
     public func search(_ query: String, limit: Int = 500) -> (items: [Item], total: Int) {
         let words = query.split(whereSeparator: \.isWhitespace).map { SnapshotIndex.fold(String($0)) }.filter { !$0.isEmpty }
         guard !words.isEmpty else { return ([], 0) }
@@ -76,7 +74,7 @@ public struct SnapshotIndex: Sendable {
         return total
     }
 
-    /// Where `word` starts in `text` at or after `from`.
+    /// Offset of the first occurrence of `word` in `text` at or after `from`.
     static func find(_ word: [UInt8], in text: [UInt8], from: Int) -> Int? {
         guard !word.isEmpty, text.count - from >= word.count else { return nil }
         let first = word[0]
@@ -93,8 +91,8 @@ public struct SnapshotIndex: Sendable {
         return nil
     }
 
-    /// How many other bytes lie between the letters of `word` when they appear in this order
-    /// in `text` at or after `from`; nil when they do not.
+    /// Subsequence match: the number of gap bytes between `word`'s letters in `text` (from
+    /// `from`), or nil if they don't all appear in order.
     static func lettersInOrder(_ word: [UInt8], in text: [UInt8], from: Int) -> Int? {
         var next = 0, first = -1, at = from
         while at < text.count && next < word.count {
@@ -114,21 +112,19 @@ public struct SnapshotIndex: Sendable {
 }
 
 extension Client {
-    /// Where the index of a snapshot is kept.
     public static func indexFile(snapshot: String) -> URL {
         let name = snapshot.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
         return Paths.index.appendingPathComponent(name + ".json")
     }
 
-    /// Writes the names of everything in these archives of a snapshot into `Paths.index`, unless
-    /// that was done before, and returns the file. Only names, sizes and dates are fetched.
-    /// A home folder has a few million of them, so they go from the client to the file line
-    /// by line and are never all in memory here.
+    /// Writes the snapshot's index into `Paths.index` (if not already there) and returns the file.
+    /// Fetches only paths, types, sizes and mtimes. A home folder has millions of entries, so
+    /// they're streamed line by line from the client to the file, never held in memory.
     public func index(snapshot: String, archives: [String]) throws -> URL {
         try Client.check(snapshot: snapshot, archives: archives)
         let manager = FileManager.default
         try Paths.createLeftOutOfBackups(Paths.index)
-        // An index stays valid, but there is one per snapshot: those not used for two weeks go.
+        // Indexes never go stale, but there is one per snapshot: drop those unused for 14 days.
         for old in (try? manager.contentsOfDirectory(at: Paths.index, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
             if let used = try? old.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                used < Date().addingTimeInterval(-14 * 86400) {
@@ -140,16 +136,15 @@ extension Client {
             try? manager.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
             return file
         }
-        // File names are private: the file is the owner's alone from the moment it exists. It
-        // is written under another name and takes its own when it is complete.
+        // File names are private: create with 0600 from the start, under a temp name, and
+        // rename into place once complete.
         let scratch = file.appendingPathExtension(UUID().uuidString)
         let descriptor = open(scratch.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
         guard descriptor >= 0 else { throw Failure(description: "The index could not be written: \(String(cString: strerror(errno))).") }
         let out = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { unlink(scratch.path) }
-        // The client prints one item to a line, {"path":…,"type":…,"mtime":…,"size":…}. With
-        // the archive's name put in front, such a line is an item of the index as it stands;
-        // an archive's name holds nothing that would need escaping.
+        // The client prints one JSON object per line, {"path":…,"type":…,"mtime":…,"size":…}.
+        // Prepending "archive" makes it an `Item` as is; archive names need no JSON escaping.
         var buffer = Data("[".utf8), lines = 0
         func write(_ line: Data, of archive: String) throws {
             guard line.count > 2, line.first == UInt8(ascii: "{") else { return }
@@ -171,7 +166,7 @@ extension Client {
                 rest.append(piece[start...])
             }
             if let failure { throw failure }
-            try write(rest, of: archive)      // a last line without its newline
+            try write(rest, of: archive)      // trailing line without newline
         }
         buffer.append(Data("]".utf8))
         try out.write(contentsOf: buffer)

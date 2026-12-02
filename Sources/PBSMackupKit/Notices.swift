@@ -1,25 +1,23 @@
 import Foundation
 
-/// Decides when the owner has to be told that backups are not happening: after three failed
-/// runs in a row, and after three days without a successful one. Each is said once, until a
-/// run has succeeded again. Skipped runs are not failures, so a Mac away from the server for
-/// a weekend stays quiet. A failed run is tried again before the interval is over, with a
-/// longer wait each time (`State.nextRun`), so three in a row are most of an hour of failing
-/// unless backups are made more often than that.
+/// Decides when to notify the user that backups aren't happening: after 3 consecutive failures,
+/// and after 3 days without a success. Each fires once until the next success. Skipped runs
+/// don't count as failures, so a Mac away from the server over a weekend stays quiet. Failed
+/// runs retry early with growing backoff (`State.nextRun`), so 3 failures in a row span most of
+/// an hour unless the backup interval is shorter.
 public struct Notices: Codable, Equatable {
     public struct Notice: Equatable {
         public let title: String
         public let body: String
     }
 
-    /// The end of the last successful run at the time each notice was posted; a later success
-    /// makes the notice possible again.
+    /// End of the last success when each notice was posted; a newer success re-arms it.
     var failingReportedAfter: Date?
     var staleReportedAfter: Date?
 
     public init() {}
 
-    /// The notice to post now, if any. Calling it again with the same state returns nil.
+    /// The notice to post now, if any. Returns nil when called again with the same state.
     public mutating func check(_ state: State, now: Date = Date()) -> Notice? {
         let lastSuccess = state.lastSuccess?.end ?? .distantPast
         if state.consecutiveFailures >= 3, failingReportedAfter != lastSuccess {
@@ -27,7 +25,7 @@ public struct Notices: Codable, Equatable {
             let reason = state.last?.reason.map { " " + $0 } ?? ""
             return Notice(title: "Backups are failing", body: "The last \(state.consecutiveFailures) backups failed.\(reason)")
         }
-        // Without any success yet, the clock starts with the first run on record.
+        // No success yet: count from the first recorded run.
         guard let since = state.lastSuccess?.end ?? state.history.first?.start,
               now.timeIntervalSince(since) > 3 * 86400, staleReportedAfter != lastSuccess else { return nil }
         staleReportedAfter = lastSuccess

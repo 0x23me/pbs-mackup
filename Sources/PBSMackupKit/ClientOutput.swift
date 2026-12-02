@@ -1,14 +1,14 @@
 import Foundation
 
-/// Reads what the client prints during a backup: JSON records (`--progress-json`, described in
-/// the fork's `pbs-client/src/report.rs`) and the lines of its log, which carry the per-archive
-/// amounts and the error text.
+/// Parses client output during a backup: JSON records (`--progress-json`, defined in
+/// proxmox-backup-macos's `pbs-client/src/report.rs`) and log lines, which carry per-archive
+/// sizes and the error text.
 public struct ClientOutput {
     public struct ProgressRecord: Equatable {
         public let entries: Int
         public let bytesProcessed: Int64
         public let bytesUploaded: Int64
-        /// What went over the network so far; nil from a client that does not count it.
+        /// Bytes sent over the network so far; nil from clients that don't report it.
         public var bytesSent: Int64? = nil
         public let path: String
         public let elapsed: Double

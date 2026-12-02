@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Builds and signs .build/PBSMackup.app: the menu bar app, the run tool, the launchd jobs and the
-# client. The client is the one built in a checkout of the fork next to this one
-# (../proxmox-backup-macos), from exactly the commit in client.commit; PBS_MACKUP_CLIENT names another
-# binary and skips that check.
+# Builds and signs .build/PBSMackup.app: menu bar app, run tool, launchd jobs and client.
+# The client comes from ../proxmox-backup-macos and must be built from the commit in
+# client.commit; PBS_MACKUP_CLIENT points at another binary and skips that check.
 #
-#   PBS_MACKUP_SIGN_IDENTITY   signing identity, "Developer ID Application" when not set
-#   PBS_MACKUP_BUNDLE_ID       bundle identifier; the run tool, the client, the Keychain service and the
-#                              launchd jobs are named after it
-#   PBS_MACKUP_VERSION         version, the content of VERSION when not set
-#   PBS_MACKUP_RUN_TOOL_PROFILE  a Developer ID provisioning profile for the run tool, for the
-#                              identifier <bundle identifier>.tool with Keychain Sharing. With it the
-#                              run tool gets a bundle of its own inside the app and keeps the token
-#                              and the key in the data protection keychain, where no other
-#                              developer's program reaches them. Without it the run tool lies next to
-#                              the app and keeps them in the login keychain.
+#   PBS_MACKUP_SIGN_IDENTITY     signing identity (default "Developer ID Application")
+#   PBS_MACKUP_BUNDLE_ID         bundle ID; run tool, client, Keychain service and launchd jobs
+#                                are named after it
+#   PBS_MACKUP_VERSION           version (default: contents of VERSION)
+#   PBS_MACKUP_RUN_TOOL_PROFILE  Developer ID provisioning profile for <bundle ID>.tool with
+#                                Keychain Sharing. With it, the run tool gets its own bundle in
+#                                the app and keeps the token and key in the data protection
+#                                keychain, out of reach of other developers' apps. Without it,
+#                                the run tool sits in Contents/MacOS and uses the login keychain.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 identity="${PBS_MACKUP_SIGN_IDENTITY:-Developer ID Application}"
@@ -32,8 +30,8 @@ if [ -z "${PBS_MACKUP_CLIENT:-}" ]; then
         exit 1
     }
 fi
-# The app has to run on a Mac without Homebrew: the client may load what macOS ships, nothing
-# else, and has no folder to look for libraries in.
+# The app must run without Homebrew: the client may only link system libraries and must have
+# no rpath.
 foreign="$(otool -L "$client" | tail -n +2 | awk '{print $1}' | grep -v -e '^/usr/lib/' -e '^/System/' || true)"
 [ -z "$foreign" ] || { echo "the client loads libraries a Mac does not have by itself:" >&2; echo "$foreign" >&2; exit 1; }
 ! otool -l "$client" | grep -q LC_RPATH || { echo "the client has a library search path" >&2; exit 1; }
@@ -46,12 +44,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources"
 cp "$bin/PBSMackup" "$app/Contents/MacOS/"
 helpers="$app/Contents/Helpers"
 cp "$client" "$helpers/proxmox-backup-client"
-# The run tool. macOS lets a program into a keychain access group only when a provisioning
-# profile says so, and looks for the profile in the bundle the program is the main program of.
-# So with a profile the run tool gets a bundle of its own inside the app, with the profile in
-# it. launchd starts it there; Contents/MacOS/pbs-mackup-run, the path the owner types at a
-# terminal, becomes a link to it, and a tool started through the link is the same program with
-# the same rights. Without a profile the run tool lies in Contents/MacOS itself.
+# The run tool. A keychain access group needs a provisioning profile, and macOS looks for it in
+# the bundle whose main executable the process is. So with a profile the run tool gets its own
+# bundle in Contents/Helpers; launchd starts it there, and Contents/MacOS/pbs-mackup-run (the
+# path users type) is a symlink to it with the same rights. Without a profile it lives in
+# Contents/MacOS directly.
 if [ -n "$profile" ]; then
     run="$helpers/PBSMackupRun.app"
     program="Contents/Helpers/PBSMackupRun.app/Contents/MacOS/pbs-mackup-run"
@@ -59,7 +56,7 @@ if [ -n "$profile" ]; then
     cp "$bin/pbs-mackup-run" "$run/Contents/MacOS/"
     cp "$profile" "$run/Contents/embedded.provisionprofile"
     ln -s "../Helpers/PBSMackupRun.app/Contents/MacOS/pbs-mackup-run" "$app/Contents/MacOS/pbs-mackup-run"
-    # Its identifier is the one the run tool is signed as and the profile is for.
+    # Must match the run tool's signing identifier and the profile.
     cat > "$run/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,7 +79,7 @@ fi
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
 cp LICENSE THIRD_PARTY.md "$app/Contents/Resources/"
 
-# macOS 26: the client carries Homebrew's OpenSSL, which is built for that version.
+# Minimum macOS 26: the client embeds Homebrew's OpenSSL, which is built for it.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -101,14 +98,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
-# Three launchd jobs, all the run tool, where it lies in the app ($program). Their names stay with
-# the name the run tool is signed as:
-# launchd remembers for a job's name which program it may start and does not learn another, so
-# a run tool under a new name needs jobs under new names (before 0.2 there was one job, ".run").
-# `scheduled`: launchd starts it every five minutes; it backs up
-# when the interval from the settings is over, and otherwise ends at once. As a background job
-# it gets the slow cores and throttled disk and network, and so does the client it starts, which
-# is right for a backup nobody is waiting for.
+# launchd jobs, all running the run tool at $program. Job labels follow the run tool's signing
+# identifier: launchd binds a label to the program it first ran and won't accept another, so a
+# renamed run tool needs new labels (before 0.2 there was a single ".run" job).
+# `scheduled`: started every 5 minutes; backs up if the configured interval has passed, else
+# exits. As a Background job it (and the client it starts) gets efficiency cores and throttled
+# disk/network I/O, which suits an unattended backup.
 agents="$app/Contents/Library/LaunchAgents"
 cat > "$agents/${id}.scheduled.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -121,8 +116,8 @@ cat > "$agents/${id}.scheduled.plist" <<PLIST
   <key>LowPriorityBackgroundIO</key><true/>
 </dict></plist>
 PLIST
-# `manual`: a backup the owner asked for with Back Up Now. Not a background job: the owner waits
-# for it, and on a fast network a background job reaches a fraction of the speed.
+# `manual`: Back Up Now. Interactive, since the user is waiting and Background throttling cuts
+# throughput a lot on fast networks.
 cat > "$agents/${id}.manual.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -133,8 +128,8 @@ cat > "$agents/${id}.manual.plist" <<PLIST
   <key>ProcessType</key><string>Interactive</string>
 </dict></plist>
 PLIST
-# `helper`: what the app talks to for everything that needs the token or the key. launchd starts
-# it when the app connects; it takes messages from the app alone.
+# `helper`: XPC service for everything in the app that needs the token or key. Started on demand;
+# accepts only the app.
 cat > "$agents/${id}.helper.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -147,10 +142,9 @@ cat > "$agents/${id}.helper.plist" <<PLIST
 </dict></plist>
 PLIST
 
-# `restore`: the run tool as root, which restores a whole home folder for the app and lets it
-# take the place of the owner's once they log out. The app registers it only while the owner
-# restores this Mac from a backup, and takes it away after. launchd starts it at boot too, so
-# that a restore that waits for the logout keeps waiting after a restart.
+# `restore`: the run tool as root. Restores a whole home folder and swaps it in after the user
+# logs out. Registered by the app only during a full restore. RunAtLoad so a restore waiting for
+# logout survives a reboot.
 cat > "$app/Contents/Library/LaunchDaemons/${id}.restore.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -164,12 +158,10 @@ cat > "$app/Contents/Library/LaunchDaemons/${id}.restore.plist" <<PLIST
 </dict></plist>
 PLIST
 
-# A run mounts its snapshot in the app's group container, where macOS asks the owner before it
-# lets another developer's program in; the files a run restores to check them and a new key on
-# its way into the Keychain go there too. The app, the run tool and the clients say that the
-# folder is theirs, so they are let in without a question. Its name begins with the developer's
-# Team ID, which a first signature tells; an ad-hoc signature names none, and such a build keeps
-# all of that in the cache.
+# Sensitive files (mounted snapshot, check restores, keys in transit) go in the app group
+# container, where macOS prompts before another developer's app gets in. App, run tool and client
+# claim the group, so they aren't prompted. The group name starts with the Team ID, read from a
+# first signature; ad-hoc signatures have none, and such builds use the cache instead.
 codesign --force --sign "$identity" "$helpers/proxmox-backup-client"
 team="$(codesign -dv "$helpers/proxmox-backup-client" 2>&1 | sed -n 's/^TeamIdentifier=\([A-Z0-9]*\)$/\1/p')"
 groups=""
@@ -178,9 +170,8 @@ if [ -n "$team" ]; then
     groups="<key>com.apple.security.application-groups</key><array><string>${team}.${id}</string></array>"
     group="--entitlements .build/groups.entitlements"
 fi
-# The profile has to be for this run tool: macOS ends a program at once that says it is in a
-# keychain access group and has no profile that agrees, so a profile that does not fit is found
-# out here and not on the owner's Mac.
+# Validate the profile here: macOS kills a process at launch if it claims a keychain access group
+# its profile doesn't grant, and we'd rather fail the build than the user's Mac.
 tool_group="$group"
 if [ -n "$profile" ]; then
     wrong() { echo "the provisioning profile $profile $1" >&2; exit 1; }
@@ -192,7 +183,7 @@ if [ -n "$profile" ]; then
     entitlement keychain-access-groups | sed 's/^ *//' | grep -q -x -F -e "${team}.*" -e "${team}.${id}" \
         || wrong "does not allow the keychain access group ${team}.${id}"
     [ "$(plutil -extract ExpirationDate raw -o - .build/profile.plist)" \> "$(date -u +%Y-%m-%dT%H:%M:%SZ)" ] || wrong "has expired"
-    # It names the certificates it goes with; the one that signs has to be among them.
+    # The signing certificate must be among the profile's DeveloperCertificates.
     rm -f .build/signer-*
     codesign -d --extract-certificates=.build/signer- "$helpers/proxmox-backup-client" 2>/dev/null
     signer="$(base64 -i .build/signer-0)"
@@ -205,12 +196,11 @@ if [ -n "$profile" ]; then
 fi
 for name in groups tool app; do
     more=""
-    # The app sends Apple events: Log Out at the end of a restore, to loginwindow, and login items, to
-    # System Events. The run tool reads login items too; macOS counts it as the app's, so it needs no entitlement.
+    # The app sends Apple events: to loginwindow (log out after a restore) and to System Events
+    # (login items). The run tool reads login items too, but macOS attributes it to the app.
     [ "$name" = app ] && more="<key>com.apple.security.automation.apple-events</key><true/>"
-    # The run tool with a profile says which program of which developer it is, as the profile
-    # has it, and is in the keychain access group the token and the key are kept in
-    # (`Keychain.place`). Nothing else in the app is in that group, the app itself included.
+    # With a profile, the run tool alone (not even the app) joins the keychain access group that
+    # holds the token and key (`Keychain.place`).
     [ "$name" = tool ] && [ -n "$profile" ] && more="<key>com.apple.application-identifier</key><string>${team}.${id}.tool</string>
   <key>com.apple.developer.team-identifier</key><string>${team}</string>
   <key>keychain-access-groups</key><array><string>${team}.${id}</string></array>"
@@ -223,24 +213,21 @@ for name in groups tool app; do
 </dict></plist>
 PLIST
 done
-# Everything gets the hardened runtime, which notarization asks for, and with it library
-# validation: macOS lets a program load only libraries of its own developer and Apple's.
-# $group is two words or none.
+# Hardened runtime everywhere (required for notarization), which includes library validation:
+# only libraries signed by Apple or our team can load. $group is deliberately unquoted (0 or 2 words).
 codesign --force --options runtime --timestamp --sign "$identity" -i "${id}.client" $group "$helpers/proxmox-backup-client"
-# The run tool signs as ".tool". The login keychain knows the program that may read the token
-# and the key by this name and the developer, not by its version: every run tool ever released
-# under this name can read what is kept there for good, which is why a run tool with a profile
-# keeps nothing there. The versions before 0.2 signed as ".run" and handed the key to whoever
-# asked, which is why the name changed; it must not be given to a tool that does. The profile
-# and the launchd jobs go by this name too. $run is the run tool, or the bundle it is in: what
-# is inside the app is signed before the app.
+# The run tool signs as ".tool". Login keychain ACLs trust this identifier + team, not a version,
+# so every run tool ever shipped under it can read those items forever; that's why the profile
+# build keeps nothing there. Before 0.2 it signed as ".run" and gave the key to any caller, hence
+# the rename; never reuse ".tool" for a build that does that. Profile and launchd jobs use this
+# name too. $run is the tool or its bundle; nested code is signed before the app.
 codesign --force --options runtime --timestamp --sign "$identity" -i "${id}.tool" $tool_group "$run"
 app_entitlements="--entitlements .build/app.entitlements"
 codesign --force --options runtime --timestamp --sign "$identity" $app_entitlements "$app"
 codesign --verify --deep --strict "$app"
 if [ -n "$profile" ]; then
-    # macOS starts the run tool with what it asks for, also through the link. A word it does
-    # not know has it print how it is used (64) and touch nothing.
+    # Smoke test: macOS must launch the tool with its entitlements, also via the symlink. An
+    # unknown command prints usage and exits 64 without side effects.
     status=0
     "$app/Contents/MacOS/pbs-mackup-run" usage > /dev/null 2>&1 || status=$?
     [ "$status" = 64 ] || { echo "the run tool does not start with its provisioning profile ($status)" >&2; exit 1; }

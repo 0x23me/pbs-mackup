@@ -9,7 +9,7 @@ func draw(_ px: Int) -> Data {
                                bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    // The macOS icon grid: an 824/1024 rounded square, centred.
+    // macOS icon grid: an 824/1024 rounded square, centred.
     let inset = s * 100 / 1024
     let box = CGRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
     let shape = NSBezierPath(roundedRect: box, xRadius: box.width * 0.225, yRadius: box.width * 0.225)
@@ -31,8 +31,8 @@ func draw(_ px: Int) -> Data {
     let ink = NSColor(srgbRed: 0.96, green: 0.97, blue: 0.95, alpha: 1)
     ink.setStroke()
     ink.setFill()
-    // The rim: three quarters of a circle from the upper left round by the right to the lower
-    // left, with an arrowhead at the upper left end that points the way a clock does not go.
+    // Rim: a 270° arc from upper left, clockwise via the right, to lower left, with an
+    // anticlockwise arrowhead at the upper-left end.
     let rim = NSBezierPath()
     rim.appendArc(withCenter: centre, radius: radius, startAngle: 130, endAngle: 220, clockwise: true)
     rim.lineWidth = box.width * 0.075
@@ -41,7 +41,7 @@ func draw(_ px: Int) -> Data {
     let tip = NSPoint(x: centre.x + radius * cos(130 * .pi / 180), y: centre.y + radius * sin(130 * .pi / 180))
     let head = NSBezierPath()
     let size = box.width * 0.105
-    // The head points anticlockwise: along the tangent at 130 degrees plus a quarter turn.
+    // Anticlockwise tangent at 130°.
     let along = (130.0 + 90) * .pi / 180
     func at(_ forward: CGFloat, _ sideways: CGFloat) -> NSPoint {
         NSPoint(x: tip.x + forward * cos(along) - sideways * sin(along), y: tip.y + forward * sin(along) + sideways * cos(along))
@@ -51,7 +51,6 @@ func draw(_ px: Int) -> Data {
     head.line(to: at(-size * 0.35, -size))
     head.close()
     head.fill()
-    // The hands.
     let hands = NSBezierPath()
     hands.move(to: NSPoint(x: centre.x, y: centre.y + radius * 0.58))
     hands.line(to: centre)

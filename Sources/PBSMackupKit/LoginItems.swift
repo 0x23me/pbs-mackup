@@ -1,16 +1,14 @@
 import AppKit
 import CoreServices
 
-/// The owner's "Open at Login" list, read and added to with Apple Events to System Events.
-/// macOS asks the owner once before a program may send them; the app asks (`permission(ask:
-/// true)`), and the grant covers the run tool, which macOS counts as the app's. A run only ever
-/// checks without asking, so it never shows a prompt.
+/// The user's "Open at Login" list, via Apple Events to System Events. This needs a one-time
+/// Automation consent. Only the app prompts (`permission(ask: true)`); the grant also covers the
+/// run tool, which macOS attributes to the app. Runs only check, so they never prompt.
 public enum LoginItems {
     public enum Permission: Equatable {
         case granted
-        /// The owner hasn't been asked yet.
         case notAsked
-        /// The owner said no, or turned it off in System Settings.
+        /// Declined, or turned off in System Settings.
         case denied
         case unknown(OSStatus)
     }
@@ -21,8 +19,8 @@ public enum LoginItems {
     private static let path: DescType = 0x7070_7468          // 'ppth'
     private static let properties: DescType = 0x7041_4C4C    // 'pALL'
 
-    /// Whether this program may send Apple Events to System Events. With `ask` the owner is
-    /// asked when they haven't been yet; it waits for their answer.
+    /// Whether we may send Apple Events to System Events. With `ask`, prompts if not yet asked
+    /// and blocks until the user answers.
     public static func permission(ask: Bool) -> Permission {
         guard launchSystemEvents() else { return .unknown(OSStatus(procNotFound)) }
         let target = NSAppleEventDescriptor(bundleIdentifier: systemEvents)
@@ -35,8 +33,7 @@ public enum LoginItems {
         }
     }
 
-    /// Why login items can't be read, in words for the manifest and the Settings window; nil
-    /// when they can.
+    /// User-facing reason login items can't be read (for the manifest and Settings); nil if they can.
     public static func reason(_ permission: Permission) -> String? {
         switch permission {
         case .granted: return nil
@@ -46,8 +43,8 @@ public enum LoginItems {
         }
     }
 
-    /// The "Open at Login" list, without asking for permission. Throws with the reason when it
-    /// can't be read, or when System Events takes longer than `timeout` seconds.
+    /// Reads the list without prompting. Throws if not permitted or System Events takes longer
+    /// than `timeout` seconds.
     public static func read(timeout: TimeInterval = 5) throws -> [LoginItem] {
         if let reason = reason(permission(ask: false)) { throw Failure(description: reason) }
         let every = specifier(want: loginItem, form: OSType(formAbsolutePosition),
@@ -59,7 +56,6 @@ public enum LoginItems {
         return parse(try send(event, timeout: timeout))
     }
 
-    /// Adds the app at `url` to the "Open at Login" list.
     public static func add(_ url: URL, timeout: TimeInterval = 5) throws {
         if let reason = reason(permission(ask: false)) { throw Failure(description: reason) }
         let event = self.event(AEEventID(kAECreateElement))
@@ -70,11 +66,11 @@ public enum LoginItems {
         _ = try send(event, timeout: timeout)
     }
 
-    /// What can be done with a recorded login item on this Mac.
+    /// What restoring a recorded login item on this Mac would take.
     public enum Restorable: Equatable {
-        /// It is in the "Open at Login" list already.
+        /// Already in the list.
         case done
-        /// Its app is installed here, at this place.
+        /// App is installed at this URL.
         case add(URL)
         case installFirst
     }
@@ -84,15 +80,13 @@ public enum LoginItems {
         return installed.map(Restorable.add) ?? .installFirst
     }
 
-    /// Where the app of a recorded login item is on this Mac: found by its bundle identifier,
-    /// wherever it lives now, or else at the recorded path.
+    /// Locates the item's app by bundle ID, falling back to the recorded path.
     public static func installed(_ item: LoginItem) -> URL? {
         if let id = item.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return url }
         return FileManager.default.fileExists(atPath: item.path) ? URL(fileURLWithPath: item.path) : nil
     }
 
-    /// Whether `item` is in `list`: the same app by bundle identifier where both know it, by
-    /// path otherwise.
+    /// Compares by bundle ID when both have one, otherwise by path.
     public static func contains(_ list: [LoginItem], _ item: LoginItem) -> Bool {
         list.contains { present in
             if let wanted = item.bundleID, let found = present.bundleID { return wanted == found }
@@ -100,8 +94,8 @@ public enum LoginItems {
         }
     }
 
-    /// The items in System Events' answer to `get properties of every login item`: a list of
-    /// records. The bundle identifier comes from the app at each path, through `bundleID`.
+    /// Parses the reply to `get properties of every login item` (a list of records). Bundle IDs
+    /// are looked up from each path via `bundleID`.
     static func parse(_ reply: NSAppleEventDescriptor,
                       bundleID: (String) -> String? = { Bundle(path: $0)?.bundleIdentifier }) -> [LoginItem] {
         guard reply.numberOfItems > 0 else { return [] }
@@ -131,7 +125,7 @@ public enum LoginItems {
         return record.coerce(toDescriptorType: DescType(typeObjectSpecifier)) ?? record
     }
 
-    /// Sends `event` and returns the direct result, or throws with System Events' error.
+    /// Returns the direct object of the reply; throws System Events' error, if any.
     private static func send(_ event: NSAppleEventDescriptor, timeout: TimeInterval) throws -> NSAppleEventDescriptor {
         let reply: NSAppleEventDescriptor
         do { reply = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: timeout) } catch {
@@ -144,7 +138,7 @@ public enum LoginItems {
         return reply.paramDescriptor(forKeyword: keyDirectObject) ?? .list()
     }
 
-    /// System Events has to run to answer, and isn't started by an event sent to it.
+    /// System Events must be running to reply; sending it an event doesn't launch it.
     private static func launchSystemEvents() -> Bool {
         if !NSRunningApplication.runningApplications(withBundleIdentifier: systemEvents).isEmpty { return true }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: systemEvents) else { return false }

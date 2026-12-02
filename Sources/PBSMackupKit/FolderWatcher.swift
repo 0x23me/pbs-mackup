@@ -1,23 +1,21 @@
 import Foundation
 
-/// Tells when something in a folder is made, replaced, renamed or removed, so that whoever shows
-/// what is in it does not have to look every second. The app watches its support folder this
-/// way: the state file, the configuration and the pause file are all written or replaced there.
-/// A file that is rewritten in place is not reported, only one that is replaced (an atomic
-/// write) or made new. What is in the folders inside it is not watched.
+/// Calls back when an entry in a folder is created, replaced, renamed or removed, to avoid
+/// polling. The app watches the support folder (config) and `Paths.guardedSupport` (state and
+/// pause files). Not recursive. In-place writes aren't reported; atomic replaces are.
 ///
-/// The folder need not be there yet, and it may go away and come back: meanwhile the nearest
-/// folder above it is watched, where it will show up. Watching ends when the watcher is let go.
+/// The folder may not exist yet or may be deleted and recreated; meanwhile the nearest existing
+/// ancestor is watched. Stops on deinit.
 public final class FolderWatcher {
     private let folder: URL
     private let queue: DispatchQueue
     private let changed: () -> Void
     private var source: DispatchSourceFileSystemObject?
-    /// False while the folder is not there and a folder above it is watched instead.
+    /// False while an ancestor is watched instead of the folder.
     private var found = false
     private var reporting = false
 
-    /// `changed` is called on `queue`, which has to be a serial one.
+    /// `changed` is called on `queue`, which must be serial.
     public init(_ folder: URL, queue: DispatchQueue = .main, changed: @escaping () -> Void) {
         self.folder = folder
         self.queue = queue
@@ -27,7 +25,7 @@ public final class FolderWatcher {
 
     deinit { source?.cancel() }
 
-    /// Watches the folder, or the nearest folder above it that is there.
+    /// Watches the folder, or its nearest existing ancestor.
     private func watch() {
         source?.cancel()
         source = nil
@@ -45,7 +43,7 @@ public final class FolderWatcher {
         source.setCancelHandler { close(file) }
         self.source = source
         source.resume()
-        // The folder may have been made between the look for it and the start of the watch.
+        // Catch the folder being created between the open() above and resume().
         if !found {
             let now = open(folder.path, O_EVTONLY)
             if now >= 0 {
@@ -58,13 +56,12 @@ public final class FolderWatcher {
     private func event() {
         guard let source else { return }
         let before = found
-        // The folder was made, or it was removed or renamed: watch what is there now.
+        // Folder appeared, or was removed/renamed: re-resolve what to watch.
         if !found || !source.data.isDisjoint(with: [.delete, .rename]) { watch() }
         if before || found { report() }
     }
 
-    /// Calls back a moment after the change, once for changes that follow each other closely:
-    /// an atomic write is two of them, the temporary file and its renaming.
+    /// Debounces by 0.1 s: an atomic write fires twice (temp file created, then renamed).
     private func report() {
         guard !reporting else { return }
         reporting = true

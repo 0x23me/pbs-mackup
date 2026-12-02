@@ -6,8 +6,8 @@ private func size(_ bytes: Int64) -> String {
     bytes <= 0 ? "nothing" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-/// The folders that are backed up with what is in them, largest first, to untick what is not
-/// needed; beside it what is usually not worth keeping, and the rules made so far.
+/// Backed-up folders with their contents by size, to untick what isn't needed; alongside,
+/// suggestions for what to leave out and the current exclude rules.
 struct WhatToBackUpView: View {
     @ObservedObject var model: SettingsModel
     @SwiftUI.State private var pattern = ""
@@ -105,7 +105,7 @@ struct WhatToBackUpView: View {
                     Button("Add Whole Home Folder") { model.add(source: NSHomeDirectory()) }
                 }
                 Spacer()
-                // Room for why a folder was not added.
+                // Why a folder couldn't be added.
                 Text(model.message).font(.callout).foregroundStyle(.red).lineLimit(4).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -162,7 +162,7 @@ struct WhatToBackUpView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Left out by you").font(.headline)
             if model.sources.count > 1 {
-                // The client gets one list for all folders, and a path in it counts from the top of each.
+                // The client gets one exclude list for all folders; paths are relative to each root.
                 Text("A path left out of one backed-up folder is left out of the others too.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -210,7 +210,7 @@ struct WhatToBackUpView: View {
         pattern = ""
     }
 
-    /// A rule for one item reads as its path; with a home folder as the only source, from `~`.
+    /// Path rules show as the path, prefixed with `~/` when the home folder is the only source.
     private func title(of rule: String) -> String {
         guard let path = LeaveOut.path(of: rule) else { return rule }
         if model.sources == [NSHomeDirectory()] { return "~/" + path }
@@ -225,10 +225,10 @@ struct WhatToBackUpView: View {
     }
 }
 
-/// The rows of one folder; a folder with listed contents opens to the same again.
+/// Rows for one folder's items; subfolders with listed children nest recursively.
 private struct ItemRows: View {
     let items: [LeaveOut.Item]
-    /// The size of the backed-up folder the rows belong to; the bars are shares of it.
+    /// Size of the backed-up root; bars are drawn as shares of it.
     let whole: Int64
     @ObservedObject var model: SettingsModel
 
@@ -292,8 +292,8 @@ private struct ItemRow: View {
         }
     }
 
-    /// Something is left out of nearly every folder (a .DS_Store); only a share worth
-    /// knowing about shows.
+    /// Nearly every folder has something excluded (.DS_Store), so only show "partly" when the
+    /// excluded share is significant.
     private var partly: Bool { item.state == .partly && item.bytes - item.backedUp >= FolderSizes.smallest }
 
     private var box: String {
@@ -347,7 +347,7 @@ private struct SourceRow: View {
     }
 }
 
-/// A bar divided into coloured shares; of the sum of its parts, or of `of` when given.
+/// Stacked bar; widths are shares of `of`, or of the parts' sum when `of` is nil.
 private struct ShareBar: View {
     let parts: [(bytes: Int64, color: Color)]
     var of: Int64?

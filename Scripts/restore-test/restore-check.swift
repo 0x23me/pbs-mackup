@@ -1,12 +1,12 @@
-// restore-check: seeds a home folder with the Mac metadata a restore has to bring back, records
-// what is in a folder (a manifest), and compares two manifests.
+// restore-check: seeds a home folder with the Mac metadata a restore must preserve, writes a
+// manifest of a folder, and diffs two manifests.
 //
 //   restore-check seed <home>                      test files in <home>/RestoreTest, a keychain item
 //   restore-check manifest <folder> <out.tsv> [--no-content]
 //   restore-check compare <before.tsv> <after.tsv> [--details <file>] [--ignore <prefix>]...
 //
 // Build: swiftc -O restore-check.swift -o restore-check
-// A manifest of a whole home folder is taken as root from a terminal that has Full Disk Access.
+// For a whole home folder, run `manifest` as root from a terminal with Full Disk Access.
 
 import CryptoKit
 import Darwin
@@ -15,10 +15,10 @@ import Foundation
 let args = CommandLine.arguments
 func die(_ message: String) -> Never { FileHandle.standardError.write((message + "\n").data(using: .utf8)!); exit(1) }
 
-/// Flags macOS sets by itself; a restored file is stored uncompressed.
+/// Flags macOS sets itself (restored files come back uncompressed); ignored.
 let systemFlags = UInt32(UF_COMPRESSED) | UInt32(UF_TRACKED)
 let datalessFlag: UInt32 = 0x4000_0000
-/// Attributes macOS manages and does not let anyone set.
+/// Managed by macOS; can't be set by anyone else.
 let unsettableAttributes: Set<String> = ["com.apple.macl", "com.apple.provenance"]
 
 func escape(_ s: String) -> String {
@@ -144,7 +144,7 @@ func load(_ path: String) -> [String: Item] {
     return items
 }
 
-/// What every backup leaves out, so missing after a restore is expected.
+/// Always excluded from backups, so missing after a restore is expected.
 let leftOut = ["Library/Caches", ".Trash"]
 let leftOutNames: Set<String> = [".DS_Store", ".TemporaryItems", ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100", ".Trashes"]
 
@@ -206,7 +206,7 @@ func compare(before beforePath: String, after afterPath: String, details: String
     for category in order + findings.keys.filter({ !order.contains($0) }).sorted() {
         guard let list = findings[category] else { continue }
         print("\(category): \(list.count)")
-        // Where they are: grouped by the first three folders.
+        // Counts per path prefix (first three components).
         var byPlace: [String: Int] = [:]
         for (path, _) in list { byPlace[path.split(separator: "/").prefix(3).joined(separator: "/"), default: 0] += 1 }
         for (place, n) in byPlace.sorted(by: { $0.value > $1.value }).prefix(8) { print("    \(String(n).padding(toLength: 7, withPad: " ", startingAt: 0)) \(place)") }
@@ -302,7 +302,7 @@ func seed(home: String) {
     chflags(path("locked.txt"), UInt32(UF_IMMUTABLE))
     chflags(path("locked-folder"), UInt32(UF_IMMUTABLE))
 
-    // A keychain item in the login keychain, only when seeding one's own home folder.
+    // Login keychain item; only when seeding your own home folder.
     guard (home as NSString).standardizingPath == NSHomeDirectory() else { print("seeded \(root) (no keychain item: not your home folder)"); return }
     run("/usr/bin/security", ["add-generic-password", "-U", "-a", NSUserName(), "-s", "pbs-mackup-restore-test", "-w", "restore-me"])
     print("seeded \(root), and the keychain item pbs-mackup-restore-test")

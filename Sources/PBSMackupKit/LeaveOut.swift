@@ -1,11 +1,10 @@
 import Darwin
 import Foundation
 
-/// The owner's rules for what to leave out, as the client takes them (`.pxarexclude` patterns),
-/// and what they mean for a measured folder. A rule that starts with a slash names one item
-/// below the backed-up folder; a rule without a slash is a name that is left out wherever it is.
+/// Exclude rules in `.pxarexclude` syntax, and their effect on a measured folder. A rule starting
+/// with `/` names one path below the backed-up folder; one without matches a name at any depth.
 public enum LeaveOut {
-    /// The rule that leaves out exactly this item; `relative` is its path below the backed-up folder.
+    /// A rule excluding exactly this path (relative to the backed-up folder), glob chars escaped.
     public static func rule(forPath relative: String) -> String {
         var rule = "/"
         for character in relative {
@@ -15,7 +14,7 @@ public enum LeaveOut {
         return rule
     }
 
-    /// The path a rule names, when it is a rule for exactly one item.
+    /// Inverse of `rule(forPath:)`; nil if the rule isn't anchored or contains a glob.
     public static func path(of rule: String) -> String? {
         guard rule.hasPrefix("/") else { return nil }
         var path = "", escaped = false
@@ -28,8 +27,8 @@ public enum LeaveOut {
         return path.hasSuffix("/") ? String(path.dropLast()) : path
     }
 
-    /// Whether `rule` leaves out the item at `relative`. Close to what the client does; rules
-    /// with `**` are judged loosely and rules that start with `!` (keep after all) never match.
+    /// Approximates the client's matching: `**` rules match loosely, and `!` (re-include) rules
+    /// never match.
     public static func matches(_ rule: String, relative: String) -> Bool {
         if rule.hasPrefix("!") || rule.isEmpty { return false }
         var pattern = rule.hasSuffix("/") ? String(rule.dropLast()) : rule
@@ -38,7 +37,7 @@ public enum LeaveOut {
             pattern.removeFirst()
             return fnmatch(pattern, relative, flags) == 0
         }
-        // Not tied to the top: it may match the end of the path at any folder boundary.
+        // Unanchored: try every suffix that starts at a path component.
         var rest = Substring(relative)
         while true {
             if fnmatch(pattern, String(rest), flags) == 0 { return true }
@@ -51,35 +50,34 @@ public enum LeaveOut {
         case included
         /// Included, with something left out below it.
         case partly
-        /// Left out by one of the owner's rules; `own` when the rule is for exactly this item.
+        /// Excluded by a user rule; `own` if the rule targets exactly this item.
         case leftOut(rule: String, own: Bool)
-        /// Left out by the backup itself.
+        /// Excluded by the backup itself.
         case automatic(FolderSizes.Reason)
-        /// Stands for everything in a folder that is too small to be listed.
+        /// Aggregate row for everything in a folder too small to list individually.
         case smaller
     }
 
-    /// One row of the list of what is in a backed-up folder.
     public struct Item: Identifiable, Equatable, Sendable {
-        /// The backed-up folder and the path below it.
+        /// Backed-up folder + NUL + relative path.
         public let id: String
         public let source: String
         public let relative: String
         public let name: String
         public let isFolder: Bool
         public let bytes: Int64
-        /// What of it goes into a backup.
+        /// Bytes that actually go into a backup.
         public let backedUp: Int64
         public let state: State
         public let children: [Item]?
     }
 
-    /// What the rules add up to for one or more measured folders.
+    /// Byte totals for one or more measured folders.
     public struct Tally: Equatable, Sendable {
         public var backedUp: Int64 = 0
         public var byRules: Int64 = 0
         public var automatic: Int64 = 0
-        /// Of `backedUp`, what copies share with their originals and the server stores once.
+        /// Part of `backedUp` shared by clones; the server stores it once.
         public var shared: Int64 = 0
         public var total: Int64 { backedUp + byRules + automatic }
         public init(backedUp: Int64 = 0, byRules: Int64 = 0, automatic: Int64 = 0, shared: Int64 = 0) {
@@ -87,7 +85,7 @@ public enum LeaveOut {
         }
     }
 
-    /// The rows for a measured folder, largest first, with what the rules do to each.
+    /// Rows for a measured folder, largest first, with each row's exclusion state.
     public static func items(_ sizes: FolderSizes, rules: [String]) -> [Item] {
         children(of: sizes.root, source: sizes.path, relative: "", rules: rules, inherited: nil)
     }
@@ -115,22 +113,21 @@ public enum LeaveOut {
             if state == nil, let rule = rules.first(where: { matches($0, relative: path) }) {
                 state = .leftOut(rule: rule, own: LeaveOut.path(of: rule) == path)
             }
-            // Below something that is left out, everything is, by the same rule but not its own.
+            // Descendants of an excluded item inherit the rule, but not as their own.
             var below = state
             if case .leftOut(let rule, _) = state { below = .leftOut(rule: rule, own: false) }
             let rows2 = child.isFolder && !child.children.isEmpty
                 ? children(of: child, source: source, relative: path, rules: rules, inherited: below) : nil
             var backedUp: Int64 = 0
             if state == nil {
-                // What is listed below says what it keeps; what is too small to be listed is kept.
+                // Sum the listed children; if none are listed, keep everything not auto-excluded.
                 backedUp = rows2.map { $0.reduce(0) { $0 + $1.backedUp } } ?? (child.bytes - child.leftOut)
                 state = backedUp < child.bytes ? .partly : .included
             }
             rows.append(Item(id: source + "\u{0}" + path, source: source, relative: path, name: child.name,
                              isFolder: child.isFolder, bytes: child.bytes, backedUp: backedUp, state: state!, children: rows2))
         }
-        // Everything too small to be listed, as one row. None of it is left out by itself
-        // beyond what `leftOut` says, and rules are not looked up for it.
+        // One row for everything too small to list. Rules aren't applied to it; only `leftOut`.
         let rest = node.bytes - listed
         if rest > 0, !node.children.isEmpty || relative.isEmpty {
             let restLeftOut = max(0, node.leftOut - listedLeftOut)
@@ -143,7 +140,7 @@ public enum LeaveOut {
 }
 
 extension Suggestions {
-    /// Something that could be left out, with what that saves.
+    /// A suggested exclude rule and how many bytes it would save.
     public struct Suggestion: Identifiable, Equatable, Sendable {
         public var id: String { rule }
         public let rule: String
@@ -166,8 +163,8 @@ extension Suggestions {
         ".mypy_cache": "type checker cache", ".pytest_cache": "test cache", ".ruff_cache": "linter cache",
     ]
 
-    /// Places in a home folder that hold what can be downloaded or made again, or that are
-    /// large and change all the time.
+    /// Home-folder paths with re-downloadable or rebuildable data, or large data that changes
+    /// constantly.
     static let places: [(path: String, title: String, note: String)] = [
         (".npm", "npm downloads", "npm fetches them again"),
         (".cache", "Caches of command line tools", ""),
@@ -201,8 +198,7 @@ extension Suggestions {
         ("Library/Logs", "Log files", ""),
     ]
 
-    /// What could be left out of a measured folder, biggest saving first. Only what saves at
-    /// least `atLeast` bytes and is not left out already.
+    /// Suggestions saving at least `atLeast` bytes that aren't already excluded, largest first.
     public static func find(in sizes: FolderSizes, rules: [String], atLeast: Int64 = 100 << 20) -> [Suggestion] {
         var found: [Suggestion] = []
         for (name, total) in sizes.names where total.bytes >= atLeast && !rules.contains(name) {

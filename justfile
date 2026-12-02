@@ -13,11 +13,11 @@ build:
 test:
     swift test
 
-# Also the run tool's tests that take and mount real APFS snapshots (needs Full Disk Access for this terminal)
+# Run tests including real APFS snapshot tests (needs Full Disk Access)
 test-snapshots:
     PBS_MACKUP_SNAPSHOT_TESTS=1 swift test
 
-# Build and sign .build/PBSMackup.app with the run tool, the launchd job and the client
+# Build and sign .build/PBSMackup.app
 bundle:
     ./Scripts/bundle.sh
 
@@ -33,7 +33,7 @@ install: bundle
     ditto .build/PBSMackup.app /Applications/PBSMackup.app
     open /Applications/PBSMackup.app
 
-# Build, sign and notarize a release into dist/, with its Homebrew cask: just release 0.1.0
+# Build, sign and notarize a release and its cask into dist/, e.g. 0.1.0
 release version:
     ./Scripts/release.sh {{version}}
 
@@ -41,6 +41,6 @@ release version:
 icon:
     swift Scripts/icon.swift
 
-# One backup run from this terminal, started by hand
+# Run one manual backup in this terminal
 backup:
     .build/PBSMackup.app/Contents/MacOS/pbs-mackup-run --manual

@@ -2,28 +2,28 @@ import AppKit
 import PBSMackupKit
 import SwiftUI
 
-/// Which snapshot's login items the screen shows; the value its window is opened with.
+/// The window's open value: which snapshot's login items to show.
 struct LoginItemsRequest: Codable, Hashable {
     var snapshot: String
     var hasSettings: Bool
 }
 
-/// The login items a snapshot recorded, and what can be done with each on this Mac. While the
-/// screen is visible it looks again every two seconds, so a row changes after an install or an add.
+/// A snapshot's recorded login items and their state on this Mac. Polls every 2 s while visible,
+/// so rows update after the user installs or adds an app.
 @MainActor
 final class LoginItemsModel: ObservableObject {
     enum Recorded: Equatable {
         case loading
         /// The snapshot is from before login items were recorded.
         case none
-        /// They couldn't be read when the backup was made, for this reason.
+        /// Couldn't be read at backup time; carries the reason.
         case unavailable(String)
         case items([LoginItem])
         case failed(String)
     }
 
     @Published var recorded = Recorded.loading
-    /// The "Open at Login" list now.
+    /// Current "Open at Login" list.
     @Published var current: [LoginItem] = []
     @Published var installed: [LoginItem: URL] = [:]
     @Published var permission: LoginItems.Permission?
@@ -95,12 +95,12 @@ final class LoginItemsModel: ObservableObject {
 }
 
 struct LoginItemsView: View {
-    /// The window is the Mac Settings layer of a snapshot; login items are its first part.
+    /// Login items are the first part of a snapshot's Mac Settings layer.
     static let title = "Mac Settings"
 
     let request: LoginItemsRequest
     @StateObject private var model = LoginItemsModel()
-    /// What to show instead of asking System Events and the run tool; for `--render login-items` only.
+    /// Canned model for `--render login-items`; skips System Events and the run tool.
     var preview: LoginItemsModel? = nil
 
     private var shown: LoginItemsModel { preview ?? model }
@@ -190,7 +190,7 @@ struct LoginItemsView: View {
         installed.map { NSWorkspace.shared.icon(forFile: $0.path) } ?? NSWorkspace.shared.icon(for: .applicationBundle)
     }
 
-    /// `host/my-mac/2026-11-12T08:00:00Z` as a date and time for people.
+    /// Formats `host/my-mac/2026-11-12T08:00:00Z` as a readable date and time.
     static func date(_ snapshot: String) -> String {
         guard let time = snapshot.split(separator: "/").last, let date = ISO8601DateFormatter().date(from: String(time)) else { return snapshot }
         return date.formatted(date: .abbreviated, time: .shortened)

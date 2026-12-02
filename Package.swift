@@ -7,7 +7,7 @@ import PackageDescription
 //   PBSMackup       the menu bar app; reads the state file the run tool writes
 let package = Package(
     name: "pbs-mackup",
-    // The same as LSMinimumSystemVersion in Scripts/bundle.sh.
+    // Keep in sync with LSMinimumSystemVersion in Scripts/bundle.sh.
     platforms: [.macOS("26.0")],
     products: [
         .executable(name: "PBSMackup", targets: ["App"]),
@@ -18,7 +18,7 @@ let package = Package(
         .target(name: "PBSMackupKit"),
         .executableTarget(name: "RunTool", dependencies: ["PBSMackupKit"]),
         .executableTarget(name: "App", dependencies: ["PBSMackupKit"]),
-        // RunTool is a dependency so that pbs-mackup-run is built before the tests that start it.
+        // RunTool so pbs-mackup-run is built before the tests that launch it.
         .testTarget(name: "PBSMackupKitTests", dependencies: ["PBSMackupKit", "RunTool"]),
         .testTarget(name: "AppTests", dependencies: ["App", "PBSMackupKit"]),
     ],

@@ -2,12 +2,12 @@ import Foundation
 import Testing
 @testable import PBSMackupKit
 
-// Reading System Events' answer about login items, and telling whether a recorded one is
-// already in the list. Nothing here sends an Apple Event.
+// Parsing System Events' login item list and matching recorded items against it.
+// No Apple Events are sent.
 
 private func code(_ text: String) -> DescType { text.utf8.reduce(0) { $0 << 8 | DescType($1) } }
 
-/// A record as System Events answers `get properties of every login item`, recorded on macOS 27.2.
+/// Shaped like System Events' reply to `get properties of every login item` (macOS 27.2).
 private func record(_ name: String, _ path: String) -> NSAppleEventDescriptor {
     let record = NSAppleEventDescriptor.record()
     record.setDescriptor(NSAppleEventDescriptor(typeCode: code("logi")), forKeyword: code("pcls"))
@@ -44,11 +44,11 @@ private func record(_ name: String, _ path: String) -> NSAppleEventDescriptor {
 @Test func aRecordedItemIsPresentByBundleIdentifierAndOtherwiseByPath() {
     let list = [LoginItem(name: "Raycast", bundleID: "com.raycast.macos", path: "/Applications/Utilities/Raycast.app"),
                 LoginItem(name: "script", bundleID: nil, path: "/Users/me/bin/script")]
-    // Moved to another folder: the same app.
+    // Moved app: matched by bundle ID.
     #expect(LoginItems.contains(list, LoginItem(name: "Raycast", bundleID: "com.raycast.macos", path: "/Applications/Raycast.app")))
-    // Another app at the path a recorded one had: not the same.
+    // A different app at the recorded path: no match.
     #expect(!LoginItems.contains(list, LoginItem(name: "Other", bundleID: "com.other", path: "/Applications/Utilities/Raycast.app")))
-    // Without a bundle identifier on either side, the path decides.
+    // Without a bundle ID on either side, match by path.
     #expect(LoginItems.contains(list, LoginItem(name: "script", bundleID: nil, path: "/Users/me/bin/script")))
     #expect(LoginItems.contains(list, LoginItem(name: "Raycast", bundleID: nil, path: "/Applications/Utilities/Raycast.app")))
     #expect(!LoginItems.contains(list, LoginItem(name: "Flux", bundleID: "org.herf.Flux", path: "/Applications/Flux.app")))
@@ -58,7 +58,7 @@ private func record(_ name: String, _ path: String) -> NSAppleEventDescriptor {
     let raycast = LoginItem(name: "Raycast", bundleID: "com.raycast.macos", path: "/Applications/Raycast.app")
     let moved = URL(fileURLWithPath: "/Applications/Utilities/Raycast.app")
     #expect(LoginItems.restorable(raycast, current: [raycast], installed: moved) == .done)
-    // Found by bundle identifier at its new place, that is the one added.
+    // Found by bundle ID at a new location: add that one.
     #expect(LoginItems.restorable(raycast, current: [], installed: moved) == .add(moved))
     #expect(LoginItems.restorable(raycast, current: [], installed: nil) == .installFirst)
 }

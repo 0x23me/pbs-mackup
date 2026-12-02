@@ -1,37 +1,31 @@
 import Darwin
 import Foundation
 
-/// A folder of its own for what a command needs only while it works: a new or imported key on
-/// its way into the Keychain (`key-…`), the files a run restores to compare them (`check-…`).
-/// It lies where other developers' programs are kept out (`Paths.guarded`), as far as this
-/// build has such a place, only the owner can enter it, and the command removes it when it is
-/// done.
+/// A private (0700) temp folder in `Paths.guarded` for one command: a key on its way into the
+/// Keychain (`key-…`) or files restored for the post-backup check (`check-…`). Removed when done.
 ///
-/// A command that is killed, or a Mac that loses power, leaves its folder behind, with an
-/// unlocked key or readable copies of the owner's files in it. `removeLeftovers` removes such
-/// folders, and it must not take the folder of a command that is still at work: a run holds
-/// `Paths.lock`, a call that makes a key holds nothing. So whoever makes a folder here holds a
-/// lock on it (`flock`) for as long as it uses it. macOS lets go of the lock when the program
-/// ends, however it ends, so a folder whose lock is free is nobody's. The folder's age says
-/// less: a check over a slow line takes longer than any age one would pick, and a clock can
-/// be set.
+/// A killed process or power loss leaves the folder behind, with an unencrypted key or copies
+/// of user files in it, so `removeLeftovers` cleans up. To tell abandoned folders from live
+/// ones, the creator holds an `flock` on the folder while using it; the kernel drops it when the
+/// process exits, however it exits. Age is no good signal: a check over a slow link can take
+/// arbitrarily long, and clocks change. (`Paths.lock` doesn't help: key creation doesn't take it.)
 public final class Scratch {
     enum Kind: String, CaseIterable { case key, check }
 
     let folder: URL
-    /// The open folder, which is what holds the lock.
+    /// fd of the folder; holds the lock.
     private var descriptor: Int32
 
     init(_ kind: Kind) throws {
         try FileManager.default.createDirectory(at: Paths.guarded, withIntermediateDirectories: true)
-        // `removeLeftovers` can come by between the making of a folder and the lock on it, and
-        // take the folder away. The lock is then on a folder that is gone, and another is made.
+        // `removeLeftovers` may delete the folder between mkdir and flock. Then the locked fd
+        // no longer matches the path, so retry with a new name.
         for _ in 0..<5 {
             let folder = Paths.guarded.appendingPathComponent("\(kind.rawValue)-\(UUID().uuidString)")
             guard mkdir(folder.path, 0o700) == 0 else { break }
             let descriptor = Scratch.open(folder)
-            // On a file system without locks the folder is used without one, and stays when
-            // it is left behind: `removeLeftovers` gets no lock there either.
+            // On a file system without flock we go unlocked; `removeLeftovers` can't lock it
+            // either, so it won't delete it.
             if descriptor >= 0 { while flock(descriptor, LOCK_EX) != 0 && errno == EINTR {} }
             var held = stat(), named = stat()
             if descriptor >= 0, fstat(descriptor, &held) == 0, lstat(folder.path, &named) == 0,
@@ -47,22 +41,21 @@ public final class Scratch {
 
     deinit { if descriptor >= 0 { close(descriptor) } }
 
-    /// The folder itself, opened: not what a link of its name leads to. In a build without a
-    /// guarded folder any program of the user could put one there.
+    /// O_NOFOLLOW: in a dev build `guarded` is the cache, where any process of the user could
+    /// plant a symlink.
     private static func open(_ folder: URL) -> Int32 {
         Darwin.open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     }
 
-    /// Removes the folder with all that is in it, and lets go of it after that. What is in it
-    /// can be restored items, which do not always let themselves be deleted; see `removeRestored`.
+    /// Deletes the folder, then releases the lock. Uses `removeRestored` since restored items may
+    /// resist deletion.
     func remove() {
         removeRestored(folder)
         if descriptor >= 0 { close(descriptor) }
         descriptor = -1
     }
 
-    /// Removes the folders of commands that did not get to remove their own: every one whose
-    /// lock is free. One that is in use, by this program or another, stays.
+    /// Deletes scratch folders whose lock is free, i.e. whose creator has exited.
     public static func removeLeftovers() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: Paths.guarded.path)) ?? []
         for name in names where Kind.allCases.contains(where: { name.hasPrefix($0.rawValue + "-") }) {
@@ -70,8 +63,8 @@ public final class Scratch {
             let descriptor = open(folder)
             guard descriptor >= 0 else { continue }
             defer { close(descriptor) }
-            // Held while the folder goes: a command that made this very folder a moment ago
-            // waits for its own lock and then finds the folder gone.
+            // Keep the lock while deleting: a creator that just made this folder blocks on its
+            // flock, then sees the inode mismatch in `init` and retries.
             guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { continue }
             removeRestored(folder)
         }

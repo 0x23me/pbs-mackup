@@ -1,27 +1,26 @@
 import Darwin
 import Foundation
 
-/// File work below a folder, done so that nobody who can change the folder meanwhile can send
-/// it elsewhere. A path is looked up anew at every call, and whoever owns a folder on the way
-/// can put a link there between two of them; for root that is a way to anyone's files. So no
-/// path is used below the folder the caller names: every folder is opened from the one above
-/// it, never through a link, and an item is reached by its name in an open folder or, better,
-/// by a descriptor of its own, which stays the item it was checked to be.
+/// File operations below a folder that are safe against concurrent symlink swaps.
+/// Paths are resolved on every call, so whoever owns a folder along the way can swap in a
+/// symlink between two calls; for root that's a route to anyone's files. So below the root no
+/// paths are used: each folder is opened relative to its parent with O_NOFOLLOW, and items are
+/// accessed by name in an open folder or, better, by their own fd, which can't change identity.
 enum Tree {
-    /// Finder's Locked and its kin: what keeps an item from being changed or deleted, also by root.
+    /// Finder's "Locked" and similar flags; they block changes and deletion, even by root.
     static let locks = UInt32(UF_IMMUTABLE | UF_APPEND)
 
     private static let folderFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
 
-    /// The folder at `path`, opened; nil when the last name is a link or no folder. The names
-    /// before it are followed as in any path: where a tree lies is for the caller to vouch for.
+    /// Opens the folder at `path`; nil if the last component is a symlink or not a folder.
+    /// Earlier components are followed normally: the caller vouches for the root's location.
     static func open(_ path: String) -> Int32? {
         let fd = Darwin.open(path, folderFlags)
         return fd >= 0 ? fd : nil
     }
 
-    /// The folder reached from the open folder `root` by `names`, one after the other and none
-    /// of them a link; nil when one is a link, no folder or not there. `root` itself for no names.
+    /// Opens `names` one level at a time below `root`, never following symlinks. Nil if any is a
+    /// symlink, not a folder, or missing. Empty `names` returns a dup of `root`.
     static func open(_ names: [String], below root: Int32) -> Int32? {
         var current = fcntl(root, F_DUPFD_CLOEXEC, 0)
         for name in names where current >= 0 {
@@ -32,7 +31,7 @@ enum Tree {
         return current >= 0 ? current : nil
     }
 
-    /// The folder `url` lies in, opened, and the name `url` has there.
+    /// Opens the parent folder of `url` and returns it with `url`'s last component.
     static func parent(of url: URL) -> (folder: Int32, name: String)? {
         let name = url.lastPathComponent
         guard !name.isEmpty, name != "/", name != ".", name != ".." else { return nil }
@@ -40,26 +39,24 @@ enum Tree {
         return fd >= 0 ? (fd, name) : nil
     }
 
-    /// A descriptor of the item `name` in the open folder `parent`, which `info` describes: of
-    /// a link itself, never of what it points to. Nil for what has none, a socket, a pipe or a
-    /// device (opening those does things), and when what is there by now is another item than
-    /// `info` describes. `forcing` is for an item about to be deleted: where it keeps its owner
-    /// out, it is made to let them in.
+    /// Opens `name` in `parent` and checks it's still the item `info` describes (same dev/inode
+    /// and type). A symlink is opened itself, not followed. Nil for sockets, pipes and devices
+    /// (opening them has side effects) or if the item was replaced. `forcing` is for items about
+    /// to be deleted: if permissions lock out the owner, they're loosened first.
     static func descriptor(of name: String, in parent: Int32, matching info: stat, forcing: Bool = false) -> Int32? {
         let kind = info.st_mode & S_IFMT
         let flags: Int32
         switch kind {
         case S_IFDIR: flags = folderFlags
-        // O_SYMLINK opens a link itself and everything else as it is.
+        // O_SYMLINK opens a symlink itself; other files are unaffected.
         case S_IFREG, S_IFLNK: flags = O_RDONLY | O_SYMLINK | O_NONBLOCK | O_NOCTTY | O_CLOEXEC
         default: return nil
         }
         var fd = openat(parent, name, flags)
         if fd < 0, errno == EACCES, forcing, geteuid() != 0 {
-            // Root is let in everywhere, so this is the owner: of an item whose mode or ACL
-            // keeps even them from reading it. Both are changed by name, as there is no
-            // descriptor yet; a user can do that only to what is theirs anyway. Root never
-            // does: a mode set by name lands on whatever has that name by then.
+            // Not root, so the owner is locked out by mode or ACL. Fix both by name, since
+            // there's no fd yet; a user can only do that to their own files anyway. Root never
+            // does this: a chmod by name could hit whatever has that name by then.
             if info.st_flags & locks != 0 { setFlags(info.st_flags & ~locks, of: name, in: parent) }
             removeACL(of: name, in: parent)
             fchmodat(parent, name, (info.st_mode & 0o7777) | (kind == S_IFDIR ? 0o700 : 0o400), AT_SYMLINK_NOFOLLOW)
@@ -75,9 +72,8 @@ enum Tree {
         return fd
     }
 
-    /// The names in an open folder.
     static func names(in folder: Int32) -> [String] {
-        // A descriptor of its own for the listing, which closes it.
+        // closedir closes the fd, so give it a dup.
         let copy = fcntl(folder, F_DUPFD_CLOEXEC, 0)
         guard copy >= 0 else { return [] }
         guard let listing = fdopendir(copy) else { close(copy); return [] }
@@ -93,8 +89,7 @@ enum Tree {
         return names
     }
 
-    /// Sets the flags of an item by its name in an open folder, for one that cannot be opened;
-    /// a link's own.
+    /// Sets file flags by name, for items that can't be opened. Doesn't follow symlinks.
     @discardableResult
     static func setFlags(_ flags: UInt32, of name: String, in parent: Int32) -> Bool {
         var list = attrlist(bitmapcount: UInt16(ATTR_BIT_MAP_COUNT), reserved: 0, commonattr: attrgroup_t(ATTR_CMN_FLAGS),
@@ -103,9 +98,9 @@ enum Tree {
         return setattrlistat(parent, name, &list, &flags, MemoryLayout<UInt32>.size, UInt32(FSOPT_NOFOLLOW)) == 0
     }
 
-    /// Takes the ACL off an item that cannot be opened. There is no call that does it by a
-    /// name in an open folder, so this one goes by the path the folder has now, and is only
-    /// for a user at what is theirs: root is not held by an ACL and never needs it.
+    /// Removes the ACL of an item that can't be opened. There's no *at() variant, so this uses
+    /// the folder's current path; only safe for a user on their own files. Root ignores ACLs
+    /// and never calls this.
     private static func removeACL(of name: String, in parent: Int32) {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard geteuid() != 0, fcntl(parent, F_GETPATH, &buffer) == 0, let none = acl_init(0) else { return }
@@ -115,25 +110,23 @@ enum Tree {
 
     // MARK: - Walking
 
-    /// An item a walk came to.
     struct Item {
-        /// The open folder it lies in, and its name there.
+        /// Open parent folder and the item's name in it.
         let parent: Int32
         let name: String
-        /// Where it lies below the folder the walk began at, which is ".".
+        /// Path relative to the walk's root, which is ".".
         let path: String
         let info: stat
-        /// A folder the walk goes into is open already.
+        /// Already-open fd for folders the walk descends into.
         fileprivate let opened: Int32?
 
-        /// Whether it is a socket, a pipe or a device, which has no descriptor to work on.
+        /// Socket, pipe or device: no fd to work with.
         var isSpecial: Bool {
             let kind = info.st_mode & S_IFMT
             return kind != S_IFDIR && kind != S_IFREG && kind != S_IFLNK
         }
 
-        /// Runs `body` with a descriptor of the item, see `descriptor`; nil without running it
-        /// when there is none to be had.
+        /// Runs `body` with an fd for the item (see `descriptor`); nil if none can be opened.
         @discardableResult
         func withDescriptor<T>(_ body: (Int32) -> T) -> T? {
             if let opened { return body(opened) }
@@ -143,8 +136,8 @@ enum Tree {
         }
     }
 
-    /// Calls `body` for `root` and every item below it, a folder before what is in it, without
-    /// following links or leaving the volume.
+    /// Calls `body` for `root` and everything below it, pre-order, without following symlinks
+    /// or crossing volumes.
     static func walk(_ root: URL, _ body: (Item) -> Void) {
         guard let (parent, name) = parent(of: root) else { return }
         defer { close(parent) }
@@ -156,7 +149,7 @@ enum Tree {
     private static func visit(_ name: String, in parent: Int32, at path: String, volume: dev_t, _ body: (Item) -> Void) {
         var info = stat()
         guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return }
-        // A folder of another volume is named and not gone into.
+        // A mount point is reported but not entered.
         let enter = info.st_mode & S_IFMT == S_IFDIR && info.st_dev == volume
         let fd = enter ? descriptor(of: name, in: parent, matching: info) : nil
         defer { if let fd { close(fd) } }
@@ -169,17 +162,15 @@ enum Tree {
 
     // MARK: - Removing
 
-    /// Removes the item `name` of the open folder `parent`, with all that is in it when it is
-    /// a folder (`itself` false leaves the folder, emptied). What keeps an item from being
-    /// deleted is taken off it first: a lock, an ACL, a folder its owner may not write to. A
-    /// link is removed and not followed, and a folder of another volume is not gone into.
-    /// `path` is what to call the item in `left`, which takes what could not be removed.
-    /// Returns whether all of it is gone.
+    /// Recursively deletes `name` in `parent` (`itself: false` empties a folder but keeps it).
+    /// Clears whatever blocks deletion first: lock flags, ACLs, a folder without owner write
+    /// access. Symlinks are removed, not followed; other volumes aren't entered. Failures are
+    /// recorded in `left` under `path`. Returns whether everything is gone.
     @discardableResult
     static func remove(_ name: String, in parent: Int32, at path: String, itself: Bool = true, left: inout Leftovers) -> Bool {
         var info = stat()
         guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
-        // Only a folder can be emptied; a link in its place is left alone.
+        // Only a folder can be emptied; a symlink in its place is left alone.
         guard itself || info.st_mode & S_IFMT == S_IFDIR else { return false }
         return remove(name, in: parent, at: path, info, itself: itself, volume: info.st_dev, left: &left)
     }
@@ -188,8 +179,8 @@ enum Tree {
                                left: inout Leftovers) -> Bool {
         guard info.st_mode & S_IFMT == S_IFDIR else {
             if unlinkat(parent, name, 0) == 0 { return true }
-            // A lock or its ACL holds it; without them, once more. A socket, a pipe or a device
-            // has no descriptor, and both come off by name.
+            // Probably a lock flag or ACL; clear them and retry. Sockets, pipes and devices have
+            // no fd, so clear both by name.
             let kind = info.st_mode & S_IFMT
             if let fd = descriptor(of: name, in: parent, matching: info, forcing: true) {
                 unlock(fd, info)
@@ -215,15 +206,14 @@ enum Tree {
             if !remove(child, in: fd, at: path + "/" + child, below, itself: true, volume: volume, left: &left) { emptied = false }
         }
         close(fd)
-        // A folder that still holds something is not named itself: what it holds is, already.
+        // Don't report a non-empty folder; its leftover contents are already reported.
         guard emptied else { return false }
         if !itself || unlinkat(parent, name, AT_REMOVEDIR) == 0 { return true }
         left.add(path)
         return false
     }
 
-    /// Takes the lock and the ACL off an open item. The lock first: a locked item does not let
-    /// go of its ACL either.
+    /// Clears lock flags and the ACL. Flags first: a locked item's ACL can't be changed.
     private static func unlock(_ fd: Int32, _ info: stat) {
         if info.st_flags & locks != 0 { fchflags(fd, info.st_flags & ~locks) }
         if let none = acl_init(0) {
@@ -233,7 +223,7 @@ enum Tree {
     }
 }
 
-/// What could not be removed: how many items, and the first of them by path.
+/// Items that couldn't be removed: the total count and the first 10 paths.
 public struct Leftovers: Sendable, Equatable {
     public private(set) var count = 0
     public private(set) var paths: [String] = []

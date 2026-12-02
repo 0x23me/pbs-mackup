@@ -2,13 +2,12 @@ import AppKit
 import PBSMackupKit
 import SwiftUI
 
-// The picture modes are for development and only in a debug build (`swift build`). The app as it
-// is bundled and released has none of this.
+// Screenshot modes for development; debug builds only.
 #if DEBUG
 
-/// For development: `PBSMackup --render settings <file.png> [backup|server|key]` draws a window's
-/// content into an image and exits, without the menu bar item and without touching the
-/// Keychain or the launchd job. The backed-up folders can be set with PBS_MACKUP_RENDER_SOURCES.
+/// `PBSMackup --render settings <file.png> [backup|server|key]` renders a window's content to a
+/// PNG and exits, without the menu bar item, Keychain or launchd job.
+/// PBS_MACKUP_RENDER_SOURCES sets the backed-up folders.
 enum Render {
     static var active = false
 
@@ -28,7 +27,7 @@ enum Render {
         }
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled],
                               backing: .buffered, defer: false)
-        // The window's own backdrop is not part of what a view draws into an image.
+        // cacheDisplay doesn't include the window background, so draw it in the view.
         window.contentView = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
         window.setFrameOrigin(NSPoint(x: -3000, y: -3000))
         window.orderFrontRegardless()
@@ -45,7 +44,7 @@ enum Render {
 }
 
 extension RestoreView {
-    /// What `--render restore <file> [form|restoring|waitingForLogout|done|failed]` shows.
+    /// Sample state for `--render restore <file> [form|restoring|waitingForLogout|done|failed]`.
     static func previewState(_ phase: String?) -> RestoreState? {
         guard let phase, let phase = RestoreState.Phase(rawValue: phase) else { return nil }
         return RestoreState(phase: phase, user: "me", uid: 501, home: "/Users/me", snapshot: "host/old-mac/2026-11-12T08:00:00Z",
@@ -58,8 +57,8 @@ extension RestoreView {
 }
 
 extension LoginItemsView {
-    /// What `--render login-items <file> [items|none|unavailable|not-allowed]` shows: every kind
-    /// of row, or one of the messages instead of them.
+    /// Sample state for `--render login-items <file> [items|none|unavailable|not-allowed]`:
+    /// every kind of row, or one of the messages.
     @MainActor static func preview(_ variant: String?) -> (request: LoginItemsRequest, model: LoginItemsModel) {
         let model = LoginItemsModel()
         let raycast = LoginItem(name: "Raycast", bundleID: "com.raycast.macos", path: "/Applications/Raycast.app")
@@ -71,7 +70,7 @@ extension LoginItemsView {
         default:
             model.recorded = .items([raycast, calculator, gone])
             model.current = [raycast]
-            // Calculator lives elsewhere now; it is found by its bundle identifier.
+            // Calculator moved to /System/Applications; it's found by bundle ID.
             model.installed = [raycast: URL(fileURLWithPath: "/Applications/Raycast.app"),
                                calculator: URL(fileURLWithPath: "/System/Applications/Calculator.app")]
             model.permission = variant == "not-allowed" ? .notAsked : .granted
@@ -80,10 +79,10 @@ extension LoginItemsView {
     }
 }
 
-/// For development: `PBSMackup --shot settings|timeline <file.png> [server|key]` starts the app
-/// as usual, opens that window as the menu would, writes a picture of the window and quits.
-/// PBS_MACKUP_RENDER_OPEN names the folder the Backups window shows (`me.pxar/Documents`),
-/// PBS_MACKUP_RENDER_WAIT the seconds to wait for the window's content (6).
+/// `PBSMackup --shot settings|timeline <file.png> [server|key]` starts the app normally, opens
+/// the window, saves a screenshot of it and quits.
+/// PBS_MACKUP_RENDER_OPEN: folder for the Backups window to show (`me.pxar/Documents`).
+/// PBS_MACKUP_RENDER_WAIT: seconds to wait for content (default 6).
 enum Shot {
     static let request: (window: String, file: String)? = {
         let arguments = CommandLine.arguments
@@ -91,7 +90,7 @@ enum Shot {
         return (arguments[at + 1], arguments[at + 2])
     }()
 
-    /// Called once by the menu bar item, which is the first view on screen.
+    /// Called once by the menu bar item, the first view on screen.
     @MainActor static func take(_ open: OpenWindowAction) {
         guard let request else { return }
         open(id: request.window)
@@ -106,8 +105,8 @@ enum Shot {
         }
     }
 
-    /// The window as it is on screen, with its frame and shadow. A program may always read its
-    /// own windows. The SDK no longer declares the function, the system still has it.
+    /// Screenshot of the window with frame and shadow (no permission needed for own windows).
+    /// `CGWindowListCreateImage` is gone from the SDK but still exists at runtime, hence dlsym.
     private static func picture(of window: NSWindow) -> CGImage? {
         typealias Function = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
@@ -119,7 +118,7 @@ enum Shot {
 
 #else
 
-/// The settings ask whether a picture is being drawn, which it never is in this build.
+/// Release stub: views check `Render.active`, which is always false here.
 enum Render {
     static let active = false
 }
