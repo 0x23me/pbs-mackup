@@ -1,22 +1,31 @@
-# Builds, signs and notarizes a release when a tag vX.Y.Z is pushed, attaches the zip to the
-# GitHub release vX.Y.Z and puts the cask into 0x23me/homebrew-tap. The tag has to match VERSION.
-# The message of an annotated tag becomes the release notes.
+# On a pushed tag vX.Y.Z (must match VERSION): build, sign and notarize, attach the zip to GitHub
+# release vX.Y.Z, and push the cask to 0x23me/homebrew-tap. An annotated tag's message becomes
+# the release notes.
 #
-# Two jobs. `build` runs other people's code (Homebrew's packages, the client's crates) and holds
-# the signing secrets; it can only read this repository. `publish` runs none of that code and is
-# the only one that can write here. The actions are pinned to commits, not to tags that can move.
+# Three jobs on separate runners, because anything a job's code leaves running can tamper with
+# that job's later steps:
 #
-# Secrets:
-#   DEVELOPER_ID_CERTIFICATE           the Developer ID Application certificate with its key, .p12, base64
-#   DEVELOPER_ID_CERTIFICATE_PASSWORD  the password of that .p12
-#   NOTARY_KEY                         an App Store Connect API key, the content of its AuthKey_….p8
-#   NOTARY_KEY_ID, NOTARY_ISSUER       that key's ID and its issuer ID
-#   RUN_TOOL_PROFILE                   the Developer ID provisioning profile of the run tool
-#                                      (<bundle identifier>.tool, with Keychain Sharing), made for the
-#                                      certificate above, base64: base64 -i ….provisionprofile.
-#                                      Without it no release is built
-#   TAP_TOKEN                          a token that can push to 0x23me/homebrew-tap; without it the
-#                                      cask is only kept as an artifact of the run
+# `client` runs third-party code (Homebrew packages; 0x23me/proxmox-backup-macos with its crates
+#   and build scripts). No secrets, read-only. Builds the client, checks it (built from
+#   client.commit, links only system libraries, no rpath) and hands on the binary with its
+#   SHA-256 and build info. The binary is trusted as is; nothing else from this job is.
+# `build` holds the signing secrets. Runs only this repo's scripts and Swift code plus Apple's
+#   tools: installs nothing, builds no third-party code, never executes the client. Verifies the
+#   SHA-256, bundles and signs. Reads version and client commit from its own checkout. Read-only.
+# `publish` runs none of the above and is the only job with write access.
+#
+# Actions are pinned to commit SHAs, not movable tags.
+#
+# Secrets (all for `build` except TAP_TOKEN, for `publish`):
+#   DEVELOPER_ID_CERTIFICATE           Developer ID Application cert + key, .p12, base64
+#   DEVELOPER_ID_CERTIFICATE_PASSWORD  password of that .p12
+#   NOTARY_KEY                         App Store Connect API key, contents of AuthKey_….p8
+#   NOTARY_KEY_ID, NOTARY_ISSUER       that key's ID and issuer ID
+#   RUN_TOOL_PROFILE                   run tool's Developer ID provisioning profile
+#                                      (<bundle ID>.tool, Keychain Sharing) for the cert above,
+#                                      base64 -i ….provisionprofile. Required.
+#   TAP_TOKEN                          token that can push to 0x23me/homebrew-tap; without it the
+#                                      cask is only kept as a run artifact
 name: Release
 
 on:
@@ -30,16 +39,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    # Homebrew's OpenSSL and zstd are linked into the client, built for the runner's macOS;
-    # this has to be the macOS version the app asks for (LSMinimumSystemVersion in bundle.sh).
+  client:
+    # Homebrew's OpenSSL and zstd are linked in, built for the runner's macOS, so this must match
+    # LSMinimumSystemVersion in bundle.sh.
     runs-on: macos-26
     timeout-minutes: 120
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      client: ${{ steps.version.outputs.client }}
+      sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,10 +61,8 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           [ "$version" = "$(tr -d '[:space:]' < VERSION)" ] || {
             echo "::error::the tag is $GITHUB_REF_NAME, VERSION says $(cat VERSION)"; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "client=$(tr -d '[:space:]' < client.commit)" >> "$GITHUB_OUTPUT"
 
-      # bundle.sh takes the client from ../proxmox-backup-macos and checks it was built from client.commit.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: 0x23me/proxmox-backup-macos
@@ -69,25 +75,106 @@ jobs:
         run: |
           brew install openssl@3 zstd pkgconf
 
-      # OpenSSL and zstd come as Homebrew has them that day and are linked into the client, and
-      # the compilers are the runner's: what went into this release is written down with it.
-      - name: Note what the release is built with
+      # Library and compiler versions vary by day and runner, so record them with the release.
+      # `build` prepends the app's line.
+      - name: Note what the client is built with
         run: |
-          mkdir -p pbs-mackup/dist
+          mkdir -p client
           {
-            echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
-            xcodebuild -version | paste -sd' ' -
-            swift --version 2>&1 | head -1
+            echo "for the client: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(xcodebuild -version | paste -sd' ' -)"
             rustc --version
             cargo --version
             brew list --versions openssl@3 zstd pkgconf
-          } | tee pbs-mackup/dist/built-with.txt
+          } | tee client/built-with.txt
 
       - name: Build the client
         working-directory: proxmox-backup-macos
         run: |
           scripts/macos/cargo.sh build --release --package proxmox-backup-client
-          env -u PBS_REPOSITORY native-target/release/proxmox-backup-client version
+
+      # Hash first, then check that same file, so `build` signs exactly the checked binary.
+      - name: Take the client out of the build
+        id: hash
+        working-directory: client
+        run: |
+          cp ../proxmox-backup-macos/native-target/release/proxmox-backup-client .
+          shasum -a 256 proxmox-backup-client | tee proxmox-backup-client.sha256
+          echo "sha256=$(cut -d' ' -f1 proxmox-backup-client.sha256)" >> "$GITHUB_OUTPUT"
+
+      # bundle.sh's checks, done here because only this job may execute the client; with
+      # PBS_MACKUP_CLIENT set (as in `build`) bundle.sh skips the commit check.
+      - name: Check the client
+        working-directory: client
+        env:
+          PINNED: ${{ steps.version.outputs.client }}
+        run: |
+          json="$(env -u PBS_REPOSITORY ./proxmox-backup-client version --output-format json)"
+          echo "$json"
+          built="$(printf '%s' "$json" | sed -n 's/.*"repoid":"\([^"]*\)".*/\1/p')"
+          [ "$built" = "$PINNED" ] || {
+            echo "::error::the client is built from ${built:-an unknown commit}, client.commit says $PINNED"; exit 1; }
+          # Must run without Homebrew: only system libraries, no rpath.
+          foreign="$(otool -L proxmox-backup-client | tail -n +2 | awk '{print $1}' | grep -v -e '^/usr/lib/' -e '^/System/' || true)"
+          [ -z "$foreign" ] || { echo "::error::the client loads libraries a Mac does not have by itself: $foreign"; exit 1; }
+          if otool -l proxmox-backup-client | grep -q LC_RPATH; then
+            echo "::error::the client has a library search path"; exit 1
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: client
+          path: client/
+          if-no-files-found: error
+
+  build:
+    needs: client
+    # Same image as `client` (whose libraries it ships) and the tests.
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      client: ${{ steps.version.outputs.client }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pbs-mackup
+          persist-credentials: false
+
+      # Repeated, not taken from `client`: its outputs could be forged by its code.
+      - name: Check the tag against VERSION
+        id: version
+        working-directory: pbs-mackup
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$version" = "$(tr -d '[:space:]' < VERSION)" ] || {
+            echo "::error::the tag is $GITHUB_REF_NAME, VERSION says $(cat VERSION)"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "client=$(tr -d '[:space:]' < client.commit)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: client
+          path: client
+
+      # Artifacts lose file modes, so restore +x. The client is never executed here.
+      - name: Check the client against its SHA-256
+        working-directory: client
+        env:
+          SHA256: ${{ needs.client.outputs.sha256 }}
+        run: |
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::no SHA-256 for the client from the client job"; exit 1; }
+          echo "$SHA256  proxmox-backup-client" | shasum -a 256 -c -
+          chmod 755 proxmox-backup-client
+
+      - name: Note what the app is built with
+        run: |
+          mkdir -p pbs-mackup/dist
+          {
+            echo "for the app: macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(xcodebuild -version | paste -sd' ' -), $(swift --version 2>&1 | head -1)"
+            cat client/built-with.txt
+          } | tee pbs-mackup/dist/built-with.txt
 
       - name: Import the signing certificate
         env:
@@ -106,6 +193,10 @@ jobs:
           security list-keychains -d user | xargs security list-keychains -d user -s "$keychain"
           security find-identity -v -p codesigning "$keychain"
 
+      # With PBS_MACKUP_CLIENT, bundle.sh only inspects (otool), copies and signs the client; the
+      # only thing it executes is our run tool, once (`pbs-mackup-run usage`).
+      # Package.swift must stay dependency-free: a package or binary target would run third-party
+      # code next to the secrets, so fail until it's built in a job like `client`.
       - name: Build, sign and notarize
         working-directory: pbs-mackup
         env:
@@ -115,8 +206,12 @@ jobs:
           PBS_MACKUP_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
           RUN_TOOL_PROFILE: ${{ secrets.RUN_TOOL_PROFILE }}
         run: |
-          # Without the profile the run tool would keep the token and the key in the login keychain.
+          if grep -q -e '\.package(' -e '\.binaryTarget(' Package.swift; then
+            echo "::error::Package.swift has a dependency, which the signing job must not build; see the head of release.yml"; exit 1
+          fi
+          # Without it, the run tool would fall back to the login keychain.
           [ -n "$RUN_TOOL_PROFILE" ] || { echo "::error::no RUN_TOOL_PROFILE secret, see the head of this file"; exit 1; }
+          export PBS_MACKUP_CLIENT="$GITHUB_WORKSPACE/client/proxmox-backup-client"
           export PBS_MACKUP_NOTARY_KEY="$RUNNER_TEMP/notary.p8"
           export PBS_MACKUP_RUN_TOOL_PROFILE="$RUNNER_TEMP/run-tool.provisionprofile"
           trap 'rm -f "$PBS_MACKUP_NOTARY_KEY" "$PBS_MACKUP_RUN_TOOL_PROFILE"' EXIT
