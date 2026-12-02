@@ -95,11 +95,18 @@ private let asTheApp = ["PBS_MACKUP_APP": "1"], unchecked = ["PBS_MACKUP_APP": "
 /// Answers no to every Touch ID prompt; the error then contains the prompt text.
 private let saysNo = ["PBS_MACKUP_CONFIRM": "refuse"]
 
+/// This test process's name as the run tool's question shows it: a long one, as a test runner
+/// outside an app has, is shortened in the middle.
+func callersName() -> String {
+    let name = Asker.name(of: getpid()) ?? ""
+    return name.count > 60 ? name.prefix(29) + "…" + name.suffix(30) : name
+}
+
 /// Prompt text for a caller that isn't the verified app. It starts with the caller's process name
 /// (here, this test process).
 private func question(_ reason: String, _ who: [String: String]) -> String {
     let asker = who["PBS_MACKUP_APP"] == "unchecked" ? "a program that may not be the PBS Mackup app" : "a program other than the PBS Mackup app"
-    return "Not confirmed: act for \(asker), one that calls itself “\(Asker.name(of: getpid()) ?? "")”, and \(reason)"
+    return "Not confirmed: act for \(asker), one that calls itself “\(callersName())”, and \(reason)"
 }
 
 @Test func onlyABuildADeveloperSignedKnowsWhoConnectsToItsHelper() {

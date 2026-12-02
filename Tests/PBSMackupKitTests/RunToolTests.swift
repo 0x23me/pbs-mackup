@@ -387,8 +387,7 @@ struct PrivateHomeTests {
     // This test process is the caller, so it's the one named.
     let saysNo = ["PBS_MACKUP_CONFIRM": "refuse"]
     let asApp = saysNo.merging(["PBS_MACKUP_APP": "1"]) { $1 }
-    let me = try #require(Asker.name(of: getpid()))
-    let notTheApp = "Not confirmed: act for a program other than the PBS Mackup app, one that calls itself “\(me)”, and "
+    let notTheApp = "Not confirmed: act for a program other than the PBS Mackup app, one that calls itself “\(callersName())”, and "
 
     // From the app: the prompt says what and where.
     let export = ["export-key", "/tmp/recovery.json"]

@@ -132,8 +132,11 @@ private func adHocCopy(of program: String, in folder: URL) throws -> URL {
 /// skipped where the app isn't installed (e.g. the release build machine).
 @Test(.enabled(if: FileManager.default.fileExists(atPath: "/Applications/PBSMackup.app/Contents/Helpers/proxmox-backup-client")))
 func theInstalledClientIsSignedByTheTeamOfTheInstalledRunTool() throws {
+    // Where the run tool has a bundle of its own, the name in Contents/MacOS is a link to it,
+    // and a signature only checks out at the real path.
+    let runTool = URL(fileURLWithPath: "/Applications/PBSMackup.app/Contents/MacOS/pbs-mackup-run").resolvingSymlinksInPath()
     var tool: SecStaticCode?
-    SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/Applications/PBSMackup.app/Contents/MacOS/pbs-mackup-run") as CFURL, [], &tool)
+    SecStaticCodeCreateWithPath(runTool as CFURL, [], &tool)
     // A self-built app without a Developer ID has no team.
     guard let team = Signature.team(in: try #require(tool)) else { return }
     let client = URL(fileURLWithPath: "/Applications/PBSMackup.app/Contents/Helpers/proxmox-backup-client")
@@ -143,7 +146,7 @@ func theInstalledClientIsSignedByTheTeamOfTheInstalledRunTool() throws {
     // The no-foreign-libraries requirement is checked against the run tool, which never had the
     // library validation exemption. (Not the installed client: older versions had it.)
     let ordinary = try #require(Signature.withoutForeignLibraries(signed))
-    #expect(Signature.isSigned(URL(fileURLWithPath: "/Applications/PBSMackup.app/Contents/MacOS/pbs-mackup-run"), as: ordinary))
+    #expect(Signature.isSigned(runTool, as: ordinary))
 }
 
 @Test func aRunningProgramIsJudgedByWhatRuns() throws {
