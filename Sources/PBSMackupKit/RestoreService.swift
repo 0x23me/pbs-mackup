@@ -304,8 +304,14 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
             state.phase = .failed
             state.message = "The Mac restarted while the home folder was being restored. Start the restore again."
         } else if state.phase == .waitingForLogout, !exists(state.places.restored) {
+            // A restored folder next to the home folder was writable by the user. Root must
+            // neither swap it in nor delete it.
+            let before = state.home + ".restored"
             state.phase = .failed
-            state.message = "The restored folder is no longer there. Start the restore again."
+            state.message = exists(URL(fileURLWithPath: before))
+                ? "This version does not finish a restore that an earlier one began. Have an administrator remove \(before) "
+                    + "(sudo rm -rf in Terminal), then start the restore again."
+                : "The restored folder is no longer there. Start the restore again."
         }
         lock.withLock { current = state; save() }
         if state.phase == .waitingForLogout { DispatchQueue.global().async { self.waitForLogout() } }

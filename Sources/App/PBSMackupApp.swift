@@ -107,6 +107,8 @@ final class StatusModel: ObservableObject {
     private var timer: Timer?
 
     init() {
+        // The state and pause files may still be in the support folder.
+        Paths.takeOverFromSupport()
         // Delete preview files left by a previous launch (e.g. after a crash), and ours on quit.
         Paths.emptyPreview()
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in

@@ -51,6 +51,8 @@ public final class Runner {
         }
         defer { close(lockFD) }
 
+        // Before loading state: it may still be in the support folder.
+        Paths.takeOverFromSupport()
         state = State.load()
         stopOrphanedClient()
         removeLeftovers()
@@ -391,6 +393,7 @@ public final class Runner {
     private func removeLeftovers() {
         Scratch.removeLeftovers()
         LocalSnapshot.unmount(Paths.mount)
+        Paths.removeNamesFromCache()
         if let date = state.localSnapshot {
             LocalSnapshot.delete(date)
             state.localSnapshot = nil

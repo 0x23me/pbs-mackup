@@ -57,8 +57,9 @@ func removeRestored(_ folder: URL) -> Leftovers {
 
 /// Atomically writes `data` to `url` with mode 0600: writes a freshly created (O_EXCL) temp
 /// file next to it, then renames it over. Readers see old or new contents, never a partial
-/// write.
-func writePrivately(_ data: Data, to url: URL) throws {
+/// write. With `replacing: false`, an existing item is left alone and this returns false.
+@discardableResult
+func writePrivately(_ data: Data, to url: URL, replacing: Bool = true) throws -> Bool {
     let folder = url.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let temporary = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
@@ -79,11 +80,13 @@ func writePrivately(_ data: Data, to url: URL) throws {
         unlink(temporary.path)
         throw Failure(description: "\(url.path) cannot be written.")
     }
-    if rename(temporary.path, url.path) != 0 {
+    if renamex_np(temporary.path, url.path, replacing ? 0 : UInt32(RENAME_EXCL)) != 0 {
         let reason = errno
         unlink(temporary.path)
+        if !replacing && reason == EEXIST { return false }
         throw Failure(description: "\(url.path) cannot be written: \(String(cString: strerror(reason))).")
     }
+    return true
 }
 
 /// Contents of a regular file, or nil. Doesn't follow symlinks and refuses devices and FIFOs,

@@ -154,9 +154,40 @@ public struct State: Codable, Equatable {
     }
 
     public func save(to url: URL = Paths.state) throws {
+        try writePrivately(encoded(), to: url)
+    }
+
+    func encoded() throws -> Data {
         let encoder = JSONEncoder.iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try writePrivately(encoder.encode(self), to: url)
+        return try encoder.encode(self)
+    }
+
+    /// What is kept of a state file from the support folder, which any process of the user
+    /// could have written (see `Paths.takeOver`): nothing beyond what the menu shows.
+    /// - Records only if they're in the past; a future start would delay the next backup.
+    /// - Not `changeBase`/`lastFullRead`: the next run reads everything.
+    /// - Not `running`: its pid could be anyone's.
+    /// - `localSnapshot` only if it's a `tmutil`-style date.
+    /// - Log paths are remapped to the new logs folder.
+    static func takenOver(from old: State, logs: (old: URL, new: URL), now: Date) -> State {
+        func fromThePast(_ record: RunRecord?) -> RunRecord? {
+            guard var record, record.start <= now, record.end <= now else { return nil }
+            record.log = record.log.flatMap { log in
+                let file = URL(fileURLWithPath: log)
+                guard file.deletingLastPathComponent().standardizedFileURL.path == logs.old.standardizedFileURL.path,
+                      Paths.isLogName(file.lastPathComponent) else { return nil }
+                return logs.new.appendingPathComponent(file.lastPathComponent).path
+            }
+            return record
+        }
+        var state = State()
+        state.last = fromThePast(old.last)
+        state.lastSuccess = fromThePast(old.lastSuccess)
+        state.consecutiveFailures = max(0, old.consecutiveFailures)
+        state.history = Array(old.history.compactMap(fromThePast).suffix(100))
+        state.localSnapshot = old.localSnapshot.flatMap { LocalSnapshot.isDate($0) ? $0 : nil }
+        return state
     }
 
     public mutating func finish(_ record: RunRecord) {

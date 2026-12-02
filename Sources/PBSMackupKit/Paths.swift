@@ -85,6 +85,67 @@ public enum Paths {
         try? folder.setResourceValues(values)
     }
 
+    /// Removes the name lists and the change marker from the cache, where they were once kept.
+    /// No-op when the guarded folder is the cache.
+    public static func removeNamesFromCache() { removeNames(from: cache, nowIn: guarded) }
+
+    static func removeNames(from cache: URL, nowIn guarded: URL) {
+        guard guarded.path != cache.path else { return }
+        // removeItem deletes a symlink itself, not its target.
+        for item in [index, sizes, settingsManifest, changedFolders, changeMarker] {
+            try? FileManager.default.removeItem(at: cache.appendingPathComponent(item.lastPathComponent))
+        }
+    }
+
+    /// Moves the state file, pause file and logs from the support folder, where they were once
+    /// kept, to `guardedSupport`, removing the old copies. No-op if they're the same folder.
+    ///
+    /// The app and the run tool both call this at startup, possibly concurrently, so every
+    /// step is idempotent. The state file is never written over an existing one (see
+    /// `writePrivately`), so a run's newer state isn't clobbered; the pause file goes to
+    /// whoever unlinks the old one first.
+    public static func takeOverFromSupport() { takeOver(from: support, into: guardedSupport) }
+
+    static func takeOver(from old: URL, into new: URL, now: Date = Date()) {
+        guard old.standardizedFileURL.path != new.standardizedFileURL.path else { return }
+        let files = FileManager.default
+        let oldLogs = old.appendingPathComponent(logs.lastPathComponent), newLogs = new.appendingPathComponent(logs.lastPathComponent)
+        let oldState = old.appendingPathComponent(state.lastPathComponent), newState = new.appendingPathComponent(state.lastPathComponent)
+        let oldPaused = old.appendingPathComponent(paused.lastPathComponent), newPaused = new.appendingPathComponent(paused.lastPathComponent)
+
+        // Any program could have written the old state file, so only the fields the menu shows
+        // are kept; see `State.takenOver`.
+        if !exists(newState), let data = readRegularFile(oldState),
+           let found = try? JSONDecoder.iso8601.decode(State.self, from: data),
+           let encoded = try? State.takenOver(from: found, logs: (oldLogs, newLogs), now: now).encoded() {
+            _ = try? writePrivately(encoded, to: newState, replacing: false)
+        }
+        try? files.removeItem(at: oldState)
+
+        // Only whoever unlinks the old file creates the new one, so a pause the user has since
+        // resumed doesn't come back.
+        if unlink(oldPaused.path) == 0 {
+            try? files.createDirectory(at: new, withIntermediateDirectories: true)
+            let file = open(newPaused.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if file >= 0 { close(file) }
+        }
+
+        // Only regular files with log names, in a real (non-symlink) logs folder: a symlink
+        // could point at any of the user's files.
+        var folder = stat()
+        if lstat(oldLogs.path, &folder) == 0, folder.st_mode & S_IFMT == S_IFDIR {
+            for name in (try? files.contentsOfDirectory(atPath: oldLogs.path)) ?? [] where isLogName(name) {
+                var info = stat()
+                let from = oldLogs.appendingPathComponent(name), to = newLogs.appendingPathComponent(name)
+                guard lstat(from.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                      (try? createLogs(newLogs)) != nil, renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else { continue }
+                fchmodat(AT_FDCWD, to.path, 0o600, AT_SYMLINK_NOFOLLOW)
+            }
+        }
+        try? files.removeItem(at: oldLogs)
+    }
+
+    /// Run log names: the start time as `2026-11-12T140005.log`, with `-N` appended on a clash.
     static func isLogName(_ name: String) -> Bool {
         name.wholeMatch(of: #/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}(-[0-9]{1,2})?\.log/#) != nil
     }

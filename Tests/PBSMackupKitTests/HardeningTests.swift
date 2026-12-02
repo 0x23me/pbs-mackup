@@ -108,6 +108,117 @@ private func question(_ reason: String, _ who: [String: String]) -> String {
     #expect(!HelperConnection.checksCaller(signedBy: .unknown))
 }
 
+@Test func namesLeftInTheCacheAreRemovedOnce() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-cache-\(UUID().uuidString)")
+    let cache = folder.appendingPathComponent("cache"), guarded = folder.appendingPathComponent("group")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    func fill() throws {
+        for name in ["index", "sizes", "preview", "changes"] {
+            try FileManager.default.createDirectory(at: cache.appendingPathComponent(name), withIntermediateDirectories: true)
+            try Data("Library/Mail".utf8).write(to: cache.appendingPathComponent(name).appendingPathComponent("names.json"))
+        }
+        for name in ["changed-folders", "settings.json", "run.lock"] { try Data().write(to: cache.appendingPathComponent(name)) }
+    }
+    try fill()
+    // No group container: the cache stays as is.
+    Paths.removeNames(from: cache, nowIn: cache)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).count == 7)
+    // With one: files holding names and the change log marker (now in the guarded folder) go;
+    // the lock and the preview stay.
+    Paths.removeNames(from: cache, nowIn: guarded)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).sorted() == ["preview", "run.lock"])
+    Paths.removeNames(from: cache, nowIn: guarded)
+
+    // A marker that is a symlink to home: the link is removed, not its target.
+    let home = folder.appendingPathComponent("home")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try Data("mine".utf8).write(to: home.appendingPathComponent("letter.txt"))
+    try FileManager.default.createSymbolicLink(at: cache.appendingPathComponent("changes"), withDestinationURL: home)
+    Paths.removeNames(from: cache, nowIn: guarded)
+    #expect(!exists(cache.appendingPathComponent("changes")))
+    #expect(FileManager.default.fileExists(atPath: home.appendingPathComponent("letter.txt").path))
+}
+
+/// A state file in the support folder was writable by any process of the user. Only what the
+/// menu shows is taken over, nothing a run relies on, and the old files are removed.
+@Test func theStateFileIsTakenOverOnceAndOnlyWhatTheMenuShows() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("pbs-mackup-takeover-\(UUID().uuidString)")
+    let old = folder.appendingPathComponent("support"), new = folder.appendingPathComponent("group")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    func run(_ outcome: Outcome, at start: Date, log: String? = nil) -> RunRecord {
+        RunRecord(start: start, end: start.addingTimeInterval(60), trigger: .scheduled, outcome: outcome, frozen: true,
+                  result: BackupResult(), log: log)
+    }
+
+    // Planted state: a full read just now, a change log position at the end, a backup starting
+    // tomorrow, a run with an arbitrary pid, and a local snapshot named "/".
+    var planted = State()
+    planted.finish(run(.success, at: now.addingTimeInterval(-7200), log: old.appendingPathComponent("logs/2026-11-12T140005.log").path))
+    planted.finish(run(.failed, at: now.addingTimeInterval(-3600), log: "/Applications/Calculator.app"))
+    planted.last = run(.success, at: now.addingTimeInterval(86400))
+    planted.lastSuccess = planted.last
+    planted.lastFullRead = now
+    planted.changeBase = ChangeBase(position: .init(event: .max, log: "log"), snapshot: "host/mac/2026-11-12T14:00:05Z", settings: "x")
+    planted.running = Running(pid: 1, start: now, trigger: .manual, progress: Progress(step: .backingUp, path: "Mail/inbox", updated: now))
+    planted.localSnapshot = "/"
+    try planted.save(to: old.appendingPathComponent("state.json"))
+    try FileManager.default.createDirectory(at: old.appendingPathComponent("logs"), withIntermediateDirectories: true)
+    try Data("checked Documents/letter.txt\n".utf8).write(to: old.appendingPathComponent("logs/2026-11-12T140005.log"))
+    try Data().write(to: old.appendingPathComponent("logs/notes.txt"))
+    let elsewhere = folder.appendingPathComponent("Documents/2026-11-12T150000.log")
+    try FileManager.default.createDirectory(at: elsewhere.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("mine".utf8).write(to: elsewhere)
+    try FileManager.default.createSymbolicLink(at: old.appendingPathComponent("logs/2026-11-12T150000.log"), withDestinationURL: elsewhere)
+    try Data().write(to: old.appendingPathComponent("paused"))
+    try Data("{}".utf8).write(to: old.appendingPathComponent("config.json"))
+
+    Paths.takeOver(from: old, into: new, now: now)
+    let state = State.load(from: new.appendingPathComponent("state.json"))
+    // History is kept; log paths only if inside the logs folder, remapped to the new location.
+    // A future `last` would postpone the next run, so it's dropped.
+    #expect(state.history.map(\.outcome) == [.success, .failed] && state.consecutiveFailures == 1)
+    #expect(state.history.map(\.log) == [new.appendingPathComponent("logs/2026-11-12T140005.log").path, nil])
+    #expect(state.last == nil && state.lastSuccess == nil)
+    // Nothing a run relies on: the next run is due and does a full read.
+    #expect(state.changeBase == nil && state.lastFullRead == nil && state.running == nil && state.localSnapshot == nil)
+    #expect(Runner.fullReadOverdue(state, now: now) != nil)
+    #expect(Runner.isDue(state, intervalMinutes: 60, now: now))
+    #expect(try FileManager.default.attributesOfItem(atPath: new.appendingPathComponent("state.json").path)[.posixPermissions] as? Int == 0o600)
+    // Only the pause marker and real log files move; symlink targets are left alone.
+    #expect(FileManager.default.fileExists(atPath: new.appendingPathComponent("paused").path))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: new.appendingPathComponent("logs").path) == ["2026-11-12T140005.log"])
+    #expect(try FileManager.default.attributesOfItem(atPath: new.appendingPathComponent("logs/2026-11-12T140005.log").path)[.posixPermissions] as? Int == 0o600)
+    #expect(FileManager.default.fileExists(atPath: elsewhere.path))
+    // Old files are removed so they're never read again; config.json stays.
+    #expect(try FileManager.default.contentsOfDirectory(atPath: old.path) == ["config.json"])
+
+    // Past records are kept as is, and a valid tmutil date is kept so that snapshot can be
+    // deleted after a crash.
+    planted.last = planted.history.last
+    planted.lastSuccess = planted.history.first
+    planted.localSnapshot = "2026-11-12-140005"
+    try planted.save(to: old.appendingPathComponent("state.json"))
+    try FileManager.default.removeItem(at: new.appendingPathComponent("state.json"))
+    Paths.takeOver(from: old, into: new, now: now)
+    let second = State.load(from: new.appendingPathComponent("state.json"))
+    #expect(second.last?.outcome == .failed && second.lastSuccess?.start == now.addingTimeInterval(-7200))
+    #expect(second.localSnapshot == "2026-11-12-140005")
+
+    // Once the new state file exists, nothing is taken over again; the old file is just removed.
+    var own = State()
+    own.finish(run(.success, at: now))
+    try own.save(to: new.appendingPathComponent("state.json"))
+    try planted.save(to: old.appendingPathComponent("state.json"))
+    Paths.takeOver(from: old, into: new, now: now)
+    #expect(State.load(from: new.appendingPathComponent("state.json")) == own)
+    #expect(!FileManager.default.fileExists(atPath: old.appendingPathComponent("state.json").path))
+
+    // Same folder (dev build): no-op.
+    Paths.takeOver(from: new, into: new, now: now)
+    #expect(State.load(from: new.appendingPathComponent("state.json")) == own)
+}
+
 @Test func onlyASnapshotsDateGoesToTmutil() {
     #expect(LocalSnapshot.isDate("2026-11-12-140005"))
     for text in ["/", "", "-", "2026-11-12", "2026-11-12-14000", "2026-11-12-1400050", "2026-11-12-140005 ", " 2026-11-12-140005",
