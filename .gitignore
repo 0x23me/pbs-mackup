@@ -1,3 +1,4 @@
 .build/
 dist/
 /Scripts/restore-test/restore-check
+UITests/*.xcodeproj

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Searches a results folder for the API token and fails if it is anywhere in it. The token is
+# only ever a pattern file for grep: not an argument, and never printed.
+#
+#   search-token <folder> [--token-from <command>]
+#
+# Without the option the command is $PBS_MACKUP_UITEST_TOKEN_FROM, as for `run`.
+set -uo pipefail
+folder="$1"; shift
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+[ "${1:-}" != --token-from ] || token_from="$2"
+[ -n "$token_from" ] || { echo "no command that prints the token: --token-from or PBS_MACKUP_UITEST_TOKEN_FROM" >&2; exit 2; }
+token() { bash -c "$token_from"; }
+[ "$(token | wc -c | tr -d ' ')" -ge 8 ] || { echo "the token command prints no token, so the results can't be searched for it" >&2; exit 2; }
+if grep -rqF -f <(token) "$folder"; then
+    echo "the token is in these files:" >&2
+    grep -rlF -f <(token) "$folder" >&2
+    exit 1
+fi
+echo "not found"

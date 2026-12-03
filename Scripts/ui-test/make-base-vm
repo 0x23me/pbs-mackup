@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Makes the base VM of the UI test in UTM: installs macOS from a restore image, creates the
+# test user without anyone at the keyboard, and sets the VM up for unattended UI tests. Run it
+# again after a failure: steps that are done are skipped or harmless to repeat.
+#
+#   Scripts/ui-test/make-base-vm <macOS restore image (.ipsw)>
+#
+# Needs UTM 5 on macOS 27 or later and a restore image of macOS 27 or later (UTM's unattended
+# setup doesn't work below that), and Xcode in /Applications on this Mac, which is copied in.
+# One step is left for the owner afterwards: Full Disk Access for the app (see README.md).
+#
+# Environment:
+#   PBS_MACKUP_UITEST_BASE     name of the VM (default mackup-uitest-base)
+#   PBS_MACKUP_UITEST_USER     the test account (default test). It is created with its name as
+#                              password, which is then removed (see below).
+#   PBS_MACKUP_UITEST_PUBKEY   public SSH key that may log in (default ~/.ssh/id_ed25519.pub)
+set -euo pipefail
+name="${PBS_MACKUP_UITEST_BASE:-mackup-uitest-base}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+pubkey="${PBS_MACKUP_UITEST_PUBKEY:-$HOME/.ssh/id_ed25519.pub}"
+ipsw="${1:-}"
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+[ -f "$pubkey" ] || { echo "no public key at $pubkey" >&2; exit 1; }
+[ -d /Applications/Xcode.app ] || { echo "no Xcode in /Applications to copy into the VM" >&2; exit 1; }
+say() { printf '\n== %s\n' "$*"; }
+
+if ! "$utmctl" list | grep -q " $name\$"; then
+    [ -f "$ipsw" ] || { echo "usage: $0 <macOS restore image (.ipsw)>" >&2; exit 2; }
+    say "create \"$name\" and install macOS (about 20 minutes)"
+    osascript - "$name" "$ipsw" <<'EOF'
+on run {vmName, ipswPath}
+    tell application "UTM"
+        set vm to make new virtual machine with properties {backend:apple, configuration:{name:vmName, os:macOS, macRecoveryIpsw:(POSIX file ipswPath), memory:8192, cpu cores:4, notes:"Base for the scripted UI test of PBS Mackup. Stays stopped; each run clones it. See Scripts/ui-test/README.md.", drives:{{guest size:65536}}, network interfaces:{{mode:shared}}, displays:{{dynamic resolution:false}}}}
+        install vm
+        repeat
+            delay 20
+            if not (installing of (query install vm)) then exit repeat
+        end repeat
+    end tell
+end run
+EOF
+    say "first start: create the user \"$user\" with automatic login and Remote Login"
+    osascript - "$name" "$user" <<'EOF'
+on run {vmName, userName}
+    tell application "UTM" to start virtual machine vmName provisioning {full name:userName, username:userName, password:userName, automatic login:true, remote login:true}
+end run
+EOF
+elif "$utmctl" status "$name" | grep -q stopped; then
+    "$utmctl" start "$name"
+fi
+
+say "wait for the VM's address and its desktop"
+host=""
+for _ in $(seq 120); do
+    host="$("$utmctl" ip-address "$name" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+    [ -z "$host" ] || break
+    sleep 5
+done
+[ -n "$host" ] || { echo "the VM got no address within 10 minutes" >&2; exit 1; }
+options=(-o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+
+vm() { ssh "${options[@]}" -o BatchMode=yes "$user@$host" "$@"; }
+desktop_is_up='test "$(stat -f %Su /dev/console)" = "$(id -un)" && pgrep -xq Dock'
+
+if ! vm true 2>/dev/null; then
+    # Until the key is in place, SSH logs in with the password the account was created with.
+    askpass="$(mktemp)"
+    trap 'rm -f "$askpass"' EXIT
+    printf '#!/bin/sh\necho %s\n' "$user" > "$askpass"
+    chmod 700 "$askpass"
+    first() { SSH_ASKPASS="$askpass" SSH_ASKPASS_REQUIRE=force ssh "${options[@]}" -o PreferredAuthentications=password,keyboard-interactive "$user@$host" "$@"; }
+    for _ in $(seq 120); do
+        first "$desktop_is_up" 2>/dev/null && break
+        sleep 5
+    done
+
+    say "SSH key and sudo without a password"
+    first 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat > ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys' < "$pubkey"
+    first "echo $user | sudo -S -p '' sh -c 'echo \"$user ALL=(ALL) NOPASSWD: ALL\" > /etc/sudoers.d/uitest && chmod 440 /etc/sudoers.d/uitest'"
+fi
+vm 'sudo -n true'
+for _ in $(seq 120); do
+    vm "$desktop_is_up" 2>/dev/null && break
+    sleep 5
+done
+
+# The app asks for Touch ID or the login password before it writes the key's recovery copy.
+# An account without a password is the one case where macOS has nothing to ask for, so the
+# tests can go through that step. SSH doesn't accept an empty password, only the key.
+if ! vm 'dscl . -authonly "$(id -un)" ""' > /dev/null 2>&1; then
+    say "no password for \"$user\", so macOS doesn't ask when the app saves the recovery file"
+    vm "sysadminctl -screenLock off -password $user 2>&1 | tail -1
+        sysadminctl -oldPassword $user -newPassword '' 2>&1 | tail -1
+        dscl . -authonly $user ''"
+    # Automatic login keeps the password in /etc/kcpassword, masked with a fixed key. This is
+    # the empty password, masked.
+    vm "printf '\\x7d\\x89\\x52\\x23\\xd2\\xbc\\xdd\\xea\\xa3\\xb9\\x1f\\x7d' | sudo tee /etc/kcpassword > /dev/null && sudo chmod 600 /etc/kcpassword"
+fi
+
+say "no sleep, screen saver or updates"
+vm "sudo pmset -a sleep 0 displaysleep 0 disksleep 0 powernap 0
+    defaults -currentHost write com.apple.screensaver idleTime -int 0
+    sudo softwareupdate --schedule off > /dev/null
+    for key in AutomaticCheckEnabled AutomaticDownload AutomaticallyInstallMacOSUpdates ConfigDataInstall CriticalUpdateInstall; do
+        sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate \$key -bool false
+    done
+    sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false"
+
+say "copy Xcode in (several GB) and set it up for UI tests"
+if ! vm 'test -d /Applications/Xcode.app'; then
+    tar -C /Applications -cf - Xcode.app | vm 'sudo tar -C /Applications -xf -'
+fi
+vm "sudo xcode-select -s /Applications/Xcode.app
+    sudo xcodebuild -license accept
+    sudo xcodebuild -runFirstLaunch
+    sudo DevToolsSecurity -enable > /dev/null
+    sudo dseditgroup -o edit -a $user -t user _developer
+    sudo automationmodetool enable-automationmode-without-authentication
+    xcodebuild -version | head -1; automationmodetool"
+
+say "shut down"
+vm 'sudo shutdown -h now' || true
+for _ in $(seq 60); do
+    "$utmctl" status "$name" | grep -q stopped && break
+    sleep 5
+done
+"$utmctl" status "$name"
+echo "\"$name\" is ready, except for Full Disk Access: see README.md, \"Full Disk Access\"."

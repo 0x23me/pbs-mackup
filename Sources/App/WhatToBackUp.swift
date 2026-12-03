@@ -100,7 +100,7 @@ struct WhatToBackUpView: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
             HStack {
-                Button("Add Folder…") { model.addFolders() }
+                Button("Add Folder…") { model.addFolders() }.accessibilityIdentifier("settings.addFolder")
                 if !model.sources.contains(NSHomeDirectory()) {
                     Button("Add Whole Home Folder") { model.add(source: NSHomeDirectory()) }
                 }
@@ -343,6 +343,7 @@ private struct SourceRow: View {
             if let bytes { Text(size(bytes)).monospacedDigit().foregroundStyle(.secondary) }
             Button(action: remove) { Image(systemName: "minus.circle") }
                 .buttonStyle(.borderless).help("Stop backing up this folder")
+                .accessibilityIdentifier("settings.removeFolder")
         }
     }
 }

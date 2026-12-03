@@ -264,10 +264,11 @@ struct StatusMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(headline).font(.title3.bold())
+                Text(headline).font(.title3.bold()).accessibilityIdentifier("status.headline")
                 ForEach(details, id: \.text) { line in
                     Text(line.text).font(.callout).foregroundStyle(.secondary)
                         .lineLimit(line.oneLine ? 1 : nil).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier(line.id)
                 }
                 if model.status == .running {
                     // Determinate if a previous backup gives the expected size; indeterminate otherwise.
@@ -285,33 +286,33 @@ struct StatusMenu: View {
                 if !model.agent.isEmpty { MenuNote(text: model.agent) }
                 if !model.fullDiskAccess {
                     MenuNote(text: "Full Disk Access is off, so backups read the folders as they are, not a frozen snapshot of them.")
-                    MenuRow(title: "Open Full Disk Access Settings", symbol: "lock.open", opens: true) { StatusModel.openFullDiskAccess() }
+                    MenuRow(id: "fullDiskAccess", title: "Open Full Disk Access Settings", symbol: "lock.open", opens: true) { StatusModel.openFullDiskAccess() }
                 }
                 if model.status == .running {
-                    MenuRow(title: "Cancel Backup", symbol: "xmark", trailing: started) { model.cancel() }
+                    MenuRow(id: "cancelBackup", title: "Cancel Backup", symbol: "xmark", trailing: started) { model.cancel() }
                 } else {
-                    MenuRow(title: "Back Up Now", symbol: "arrow.clockwise", trailing: nextBackup.map { "Next at \($0)" } ?? "") { model.backUpNow() }
+                    MenuRow(id: "backUpNow", title: "Back Up Now", symbol: "arrow.clockwise", trailing: nextBackup.map { "Next at \($0)" } ?? "") { model.backUpNow() }
                         .disabled(model.status == .notSetUp)
                 }
                 if model.paused {
-                    MenuRow(title: "Resume Automatic Backups", symbol: "play.fill", trailing: "Paused") { model.togglePause() }
+                    MenuRow(id: "resume", title: "Resume Automatic Backups", symbol: "play.fill", trailing: "Paused") { model.togglePause() }
                 } else {
-                    MenuRow(title: "Pause Automatic Backups", symbol: "pause.fill") { model.togglePause() }
+                    MenuRow(id: "pause", title: "Pause Automatic Backups", symbol: "pause.fill") { model.togglePause() }
                 }
-                MenuRow(title: "Browse Backups…", symbol: "clock.arrow.circlepath", opens: true) {
+                MenuRow(id: "browse", title: "Browse Backups…", symbol: "clock.arrow.circlepath", opens: true) {
                     openWindow(id: "timeline")
                     NSApp.activate(ignoringOtherApps: true)
                 }.disabled(model.status == .notSetUp)
-                MenuRow(title: model.status == .notSetUp ? "Set Up…" : "Settings…", symbol: "gearshape", opens: true) {
+                MenuRow(id: "settings", title: model.status == .notSetUp ? "Set Up…" : "Settings…", symbol: "gearshape", opens: true) {
                     openWindow(id: "settings")
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                MenuRow(title: "\(RestoreModel.title)…", symbol: "arrow.down.doc", opens: true) {
+                MenuRow(id: "restore", title: "\(RestoreModel.title)…", symbol: "arrow.down.doc", opens: true) {
                     openWindow(id: "restore")
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                MenuRow(title: "Open Log", symbol: "doc.text", opens: true) { model.openLog() }.disabled(model.log == nil)
-                MenuRow(title: "Quit", symbol: "power") { NSApp.terminate(nil) }
+                MenuRow(id: "openLog", title: "Open Log", symbol: "doc.text", opens: true) { model.openLog() }.disabled(model.log == nil)
+                MenuRow(id: "quit", title: "Quit", symbol: "power") { NSApp.terminate(nil) }
             }
             .padding(6)
         }
@@ -332,10 +333,13 @@ struct StatusMenu: View {
     }
 
     /// Secondary lines under the headline. All wrap except the current file name, which changes
-    /// every second and would make the panel jump in height.
-    private var details: [(text: String, oneLine: Bool)] {
+    /// every second and would make the panel jump in height. The id is the line's accessibility
+    /// identifier, for the UI tests.
+    private var details: [(text: String, oneLine: Bool, id: String)] {
         var lines: [String] = []
         var file: Int?
+        var lastBackup: Int?
+        var next: Int?
         let state = model.state
         switch model.status {
         case .notSetUp:
@@ -362,12 +366,19 @@ struct StatusMenu: View {
             lines.append("\(unreadable) item\(unreadable == 1 ? "" : "s") could not be read and \(unreadable == 1 ? "was" : "were") left out. The log names \(unreadable == 1 ? "it" : "them").")
         }
         if let success = state.lastSuccess {
+            lastBackup = lines.count
             lines.append("Last backup: \(success.end.formatted(date: .abbreviated, time: .shortened))" + summary(success))
         } else if model.status != .notSetUp {
+            lastBackup = lines.count
             lines.append("No backup yet.")
         }
-        if let nextBackup { lines.append("Next backup: \(nextBackup)") }
-        return lines.enumerated().map { ($1, $0 == file) }
+        if let nextBackup {
+            next = lines.count
+            lines.append("Next backup: \(nextBackup)")
+        }
+        return lines.enumerated().map { index, text in
+            (text, index == file, index == lastBackup ? "status.lastBackup" : index == next ? "status.nextBackup" : "status.detail")
+        }
     }
 
     private var nextBackup: String? {
@@ -401,6 +412,8 @@ private struct MenuBadge: View {
 
 /// Popover action row: badge, title, trailing text, and a chevron if it opens a window.
 private struct MenuRow: View {
+    /// Accessibility identifier, as `menu.<id>`; stays the same when the title changes with state.
+    let id: String
     let title: String
     let symbol: String
     var trailing = ""
@@ -424,6 +437,7 @@ private struct MenuRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("menu.\(id)")
         .opacity(enabled ? 1 : 0.45)
         .onHover { hovered = $0 }
     }

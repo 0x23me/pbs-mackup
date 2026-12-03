@@ -430,17 +430,18 @@ struct SettingsView: View {
         .frame(minWidth: 900, idealWidth: 940, minHeight: 620, idealHeight: 700)
         .safeAreaInset(edge: .bottom) {
             HStack {
-                Text(finishHint).font(.callout).foregroundStyle(.secondary)
+                Text(finishHint).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("settings.finishHint")
                 Spacer()
                 Button("Done") { if model.finish() { dismissWindow(id: "settings") } }
                     .keyboardShortcut(.defaultAction).disabled(!model.canFinish)
+                    .accessibilityIdentifier("settings.done")
             }
             .padding(12)
             .background(.bar)
         }
         .alert("This server's certificate needs your confirmation", isPresented: Binding(
             get: { model.unconfirmed != nil }, set: { if !$0 { model.unconfirmed = nil } })) {
-            Button("Trust This Server") { model.confirmCertificate() }
+            Button("Trust This Server") { model.confirmCertificate() }.accessibilityIdentifier("trustServer")
             Button("Cancel", role: .cancel) { model.unconfirmed = nil }
         } message: {
             Text("PBS Mackup cannot verify it with the certificate authorities that macOS ships with. That is so for a certificate the server made for itself, and for one from an authority of your own, even one your Keychain trusts. Compare this fingerprint with the one on the server's dashboard:\n\n\(model.unconfirmed?.fingerprint ?? "")")
@@ -455,16 +456,20 @@ struct SettingsView: View {
         Form {
             Section("Server") {
                 TextField("Repository", text: $model.repository, prompt: Text("user@realm!token@host:datastore"))
-                TextField("Namespace", text: $model.namespace)
-                TextField("Name of this Mac's backups", text: $model.backupID)
+                    .accessibilityIdentifier("settings.repository")
+                TextField("Namespace", text: $model.namespace).accessibilityIdentifier("settings.namespace")
+                TextField("Name of this Mac's backups", text: $model.backupID).accessibilityIdentifier("settings.backupName")
                 SecureField("API token secret", text: $model.token,
                             prompt: Text(model.status?.token == true ? "stored in the Keychain; type to replace" : "paste the secret"))
+                    .accessibilityIdentifier("settings.token")
                 HStack {
                     Button("Test Connection") { Task { await model.testConnection() } }
                         .disabled(model.busy || model.repository.isEmpty)
+                        .accessibilityIdentifier("settings.testConnection")
                     if model.busy { ProgressView().controlSize(.small) }
                     Text(model.message).foregroundStyle(model.accepted == nil ? .red : .secondary)
                         .font(.callout).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.message")
                 }
             }
 
@@ -532,6 +537,7 @@ struct SettingsView: View {
                     }
                     HStack {
                         Button("Save Recovery File…") { Task { await model.saveRecoveryFile() } }
+                            .accessibilityIdentifier("settings.saveRecoveryFile")
                         Button("Print Paper Key…") { Task { await model.printPaperKey() } }
                         Spacer()
                         // Offered even with a key present (e.g. to restore an earlier key). The
@@ -547,15 +553,17 @@ struct SettingsView: View {
                     if model.keyIsNew {
                         Toggle("I stored the recovery copy somewhere other than this Mac", isOn: $model.recoveryConfirmed)
                             .disabled(!model.recoveryExported)
+                            .accessibilityIdentifier("settings.recoveryStored")
                     }
                 } else {
                     HStack {
-                        Button("Create New Key") { Task { await model.createKey() } }
+                        Button("Create New Key") { Task { await model.createKey() } }.accessibilityIdentifier("settings.createKey")
                         Button("Import Existing Key…") { Task { await model.importKey() } }
                     }
                 }
                 if !model.keyMessage.isEmpty {
                     Text(model.keyMessage).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings.keyMessage")
                 }
             } header: {
                 Text("Encryption key")

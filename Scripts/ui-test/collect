@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Copies a run's evidence from the test Mac into the results folder: screenshots out of the
+# result bundle, the app's and run tool's messages in the system log, the run tool's logs and
+# state from the group container, the list of backups the tests started, and the launchd jobs.
+#
+#   collect <user@host> <uid> <bundle id> <results folder>
+set -uo pipefail
+target="$1"; uid="$2"; id="$3"; results="$4"
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${ssh_options[@]}" "$target" "$@"; }
+
+if [ -d "$results/result.xcresult" ]; then
+    xcrun xcresulttool export attachments --path "$results/result.xcresult" --output-path "$results/screenshots" > /dev/null 2>&1 ||
+        echo "could not export the screenshots" >&2
+fi
+
+# The group container is named <team>.<bundle id>; reading it over SSH needs no prompt.
+mkdir -p "$results/logs"
+vm 'cd ~/Library/Group\ Containers/*.'"$id"' 2>/dev/null && tar -cf - logs state.json 2>/dev/null' | tar -xf - -C "$results" 2>/dev/null ||
+    echo "no run tool logs on the test Mac" >&2
+vm 'cat ~/MackupUITest-expected-runs.txt 2>/dev/null' > "$results/expected-runs.txt"
+# What the app and the run tool logged themselves, and errors of the system in their processes;
+# not the frameworks' routine messages, which are hundreds of thousands of lines.
+vm "/usr/bin/log show --last 2h --style compact --predicate 'subsystem == \"$id\" OR sender == \"PBSMackup\" OR sender == \"PBSMackupRun\" OR ((process == \"PBSMackup\" OR process == \"PBSMackupRun\") AND (messageType == error OR messageType == fault))' 2>/dev/null" > "$results/system-log.txt"
+vm "for job in scheduled manual helper; do echo \"== $id.\$job\"; launchctl print gui/$uid/$id.\$job 2>&1 | grep -E 'state =|last exit|runs =|program =|path =' ; done" > "$results/launchd-jobs.txt"
+exit 0

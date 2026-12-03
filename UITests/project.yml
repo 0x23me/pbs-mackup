@@ -1,0 +1,30 @@
+# The UI tests of PBS Mackup: an XCUITest bundle with no host app, which drives the installed
+# app by bundle ID. `xcodegen generate` makes PBSMackupUITests.xcodeproj from this file; the
+# project isn't committed. Scripts/ui-test/run builds and runs the tests.
+name: PBSMackupUITests
+options:
+  deploymentTarget:
+    macOS: "15.0"
+targets:
+  PBSMackupUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.0x23.pbs-mackup.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        # The tests seed and compare files in the user's real home folder, so the test runner
+        # must not be sandboxed. Xcode sandboxes it unless the entitlements say otherwise.
+        ENABLE_APP_SANDBOX: NO
+        CODE_SIGN_ENTITLEMENTS: Runner.entitlements
+        SWIFT_VERSION: "6.0"
+schemes:
+  PBSMackupUITests:
+    build:
+      targets:
+        PBSMackupUITests: [test]
+    test:
+      targets: [PBSMackupUITests]

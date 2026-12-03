@@ -258,9 +258,9 @@ final class TimelineModel: ObservableObject {
         let alert = NSAlert()
         alert.messageText = "“\(name)” already exists in \(folder.lastPathComponent)."
         alert.informativeText = "Replace it with the version from the backup, keep both, or leave this one out?"
-        alert.addButton(withTitle: "Keep Both")
-        alert.addButton(withTitle: "Replace")
-        alert.addButton(withTitle: "Skip")
+        alert.addButton(withTitle: "Keep Both").setAccessibilityIdentifier("timeline.keepBoth")
+        alert.addButton(withTitle: "Replace").setAccessibilityIdentifier("timeline.replace")
+        alert.addButton(withTitle: "Skip").setAccessibilityIdentifier("timeline.skip")
         alert.showsSuppressionButton = more
         alert.suppressionButton?.title = "Do the same for the other items"
         let answer: Client.Conflict
@@ -386,11 +386,13 @@ struct TimelineView: View {
                     Text(snapshot.time.formatted(.relative(presentation: .named))).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .accessibilityIdentifier("timeline.snapshots")
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
             VStack(spacing: 0) {
                 HStack {
                     Button { Task { await model.up() } } label: { Image(systemName: "chevron.up") }
+                        .accessibilityIdentifier("timeline.up")
                         .disabled(model.archive == nil && !model.searching)
                         .keyboardShortcut(.upArrow, modifiers: .command)
                         .help(model.searching ? "Back to the folder" : "Enclosing folder")
@@ -409,8 +411,10 @@ struct TimelineView: View {
                     }
                     Button("Restore to Original Location") { Task { await model.restoreSelection(toOriginal: true) } }
                         .disabled(!model.canRestore(model.selection) || model.busy)
+                        .accessibilityIdentifier("timeline.restoreToOriginal")
                     Button("Restore…") { Task { await model.restoreSelection() } }
                         .disabled(!model.canRestore(model.selection) || model.busy)
+                        .accessibilityIdentifier("timeline.restore")
                 }
                 .padding(8)
                 Divider()
@@ -436,6 +440,7 @@ struct TimelineView: View {
                             .foregroundStyle(.secondary)
                     }.width(160)
                 }
+                .accessibilityIdentifier("timeline.files")
                 .overlay {
                     if model.entries.isEmpty && !model.busy && model.archive != nil && !model.searching {
                         Text("This folder is empty").foregroundStyle(.secondary)
@@ -466,6 +471,7 @@ struct TimelineView: View {
                     Divider()
                     Text(model.message).font(.callout).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                        .accessibilityIdentifier("timeline.message")
                 }
             }
         }

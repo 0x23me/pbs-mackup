@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Deletes UI test backups on the PBS server: the named backup group, and uitest-… groups older
+# than a day that killed runs left behind. It only ever touches groups whose name starts with
+# "uitest-"; any other name is refused before a request is made.
+#
+#   server-cleanup [--repository <repo>] [--namespace <name>] [--token-from <command>] <backup name>
+#
+# The server comes from the options or from PBS_MACKUP_UITEST_REPOSITORY,
+# PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM, as for `run`.
+set -euo pipefail
+repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_NAMESPACE:-}"
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+name=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --repository) repository="$2"; shift 2 ;;
+        --namespace) namespace="$2"; shift 2 ;;
+        --token-from) token_from="$2"; shift 2 ;;
+        *) name="$1"; shift ;;
+    esac
+done
+prefix="uitest-"
+is_ours() { [[ "$1" =~ ^uitest-[0-9]{8}-[0-9]{6}$ ]]; }
+[ -n "$repository" ] && [ -n "$namespace" ] && [ -n "$token_from" ] || {
+    echo "name the server to test against: --repository, --namespace and --token-from, or PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM (see Scripts/ui-test/README.md, \"The server\")" >&2; exit 2; }
+is_ours "$name" || { echo "refused: \"$name\" is not a UI test backup name ($prefix<date>-<time>); nothing was requested" >&2; exit 2; }
+
+# user@realm!token@host[:port]:datastore
+auth="${repository%@*}"; rest="${repository##*@}"
+datastore="${rest##*:}"; server="${rest%:*}"
+case "$server" in *:*) ;; *) server="$server:8007" ;; esac
+url="https://$server/api2/json/admin/datastore/$datastore/groups"
+
+# The token goes to curl in a config read from stdin: not an argument, not in the output.
+api() {
+    printf 'header = "Authorization: PBSAPIToken=%s:%s"\n' "$auth" "$(bash -c "$token_from")" |
+        curl -sS --fail-with-body --max-time 60 -K - "$@"
+}
+delete() {
+    is_ours "$1" || { echo "refused: \"$1\"" >&2; return 2; }
+    local answer
+    if answer="$(api -X DELETE -G "$url" --data-urlencode "ns=$namespace" --data-urlencode "backup-type=host" --data-urlencode "backup-id=$1" 2> /dev/null)"; then
+        echo "deleted host/$1 in $namespace"
+    else
+        echo "could not delete host/$1 in $namespace: $(printf '%s' "$answer" | head -1)" >&2; return 1
+    fi
+}
+
+groups="$(api -G "$url" --data-urlencode "ns=$namespace")" || { echo "$groups" >&2; echo "could not list the backups in $namespace" >&2; exit 1; }
+status=0
+# The run's own group, if it got as far as a backup, and leftovers older than a day.
+day_ago=$(( $(date +%s) - 86400 ))
+while read -r id last; do
+    [ -n "$id" ] || continue
+    if [ "$id" = "$name" ] || [ "$last" -lt "$day_ago" ]; then delete "$id" || status=1; fi
+done < <(printf '%s' "$groups" | /usr/bin/python3 -c '
+import json, sys
+for group in json.load(sys.stdin)["data"]:
+    if group["backup-type"] == "host" and group["backup-id"].startswith("uitest-"):
+        print(group["backup-id"], group.get("last-backup", 0))')
+exit "$status"

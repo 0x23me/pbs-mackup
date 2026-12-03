@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Runs the UI tests of PBS Mackup on a fresh copy of the base VM and ends with pass or fail.
+# See README.md in this folder for what the host and the base VM need.
+#
+#   Scripts/ui-test/run [options]
+#
+#   --tests <which>        journeys (default), smoke, or an XCTest name such as
+#                          JourneyTests/test1SetUp
+#   --host <address>       run on a Mac that is already up instead of a fresh clone
+#   --base <name>          the UTM VM to clone (default mackup-uitest-base)
+#   --keep                 keep the clone when the run failed, to look at it
+#   --repository <repo>    PBS repository, user@realm!token@host:datastore
+#   --namespace <name>     namespace the test backs up to
+#   --token-from <command> shell command that prints the API token's secret
+#   --no-server-cleanup    leave the run's backup group on the server
+#
+# Environment:
+#   PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE, PBS_MACKUP_UITEST_TOKEN_FROM
+#                                the same as the three options above. The server has to be
+#                                named one way or the other (see README.md, "The server").
+#   PBS_MACKUP_RUN_TOOL_PROFILE  the run tool's provisioning profile (required, see bundle.sh)
+#   PBS_MACKUP_CLIENT            another client binary (see bundle.sh)
+#   PBS_MACKUP_UITEST_USER       the test Mac's user (default test)
+#   PBS_MACKUP_UITEST_BREAK      "backup" makes journey 2 fail on purpose (the folder to back
+#                                up is taken away), to check that a failure is reported
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../.."
+
+tests="journeys"; host=""; base="mackup-uitest-base"; keep=0; cleanup=1
+repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_NAMESPACE:-}"
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tests) tests="$2"; shift 2 ;;
+        --host) host="$2"; shift 2 ;;
+        --base) base="$2"; shift 2 ;;
+        --keep) keep=1; shift ;;
+        --repository) repository="$2"; shift 2 ;;
+        --namespace) namespace="$2"; shift 2 ;;
+        --token-from) token_from="$2"; shift 2 ;;
+        --no-server-cleanup) cleanup=0; shift ;;
+        -h|--help) sed -n '2,26s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+[ -n "$repository" ] && [ -n "$namespace" ] && [ -n "$token_from" ] || {
+    echo "name the server to test against: --repository, --namespace and --token-from, or PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM (see Scripts/ui-test/README.md, \"The server\")" >&2; exit 2; }
+[ -n "${PBS_MACKUP_RUN_TOOL_PROFILE:-}" ] || {
+    echo "the UI test runs the release build: name the run tool's provisioning profile in PBS_MACKUP_RUN_TOOL_PROFILE" >&2; exit 2; }
+case "$tests" in
+    journeys) only=(-only-testing:PBSMackupUITests/JourneyTests) ;;
+    smoke) only=(-only-testing:PBSMackupUITests/SmokeTests) ;;
+    *) only=(-only-testing:"PBSMackupUITests/$tests") ;;
+esac
+
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+stamp="$(date +%Y%m%d-%H%M%S)"
+backup_name="uitest-$stamp"
+results="$PWD/.build/ui-test/$stamp"
+remote="/tmp/pbs-mackup-uitest"
+bundle_id="${PBS_MACKUP_BUNDLE_ID:-me.0x23.pbs-mackup}"
+mkdir -p "$results"
+# What this script prints is evidence too, and is searched for the token like the rest.
+exec > >(tee "$results/run.log") 2>&1
+clone=""; verdict="fail"; failed_at=""
+
+say() { printf '\n== %s\n' "$*"; }
+# The clones are throwaway copies on a host-only address, with a host key that is the base's:
+# nothing to remember, and nothing to compare a changed address against.
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
+# Runs a command in the user's desktop session, where the pasteboard, the menu bar and the
+# test runner live. An SSH session isn't part of it.
+desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
+# Prints the token. Never called where its output reaches the terminal or a file.
+token() { bash -c "$token_from"; }
+
+finish() {
+    status=$?
+    trap - EXIT
+    if [ -n "$clone" ]; then
+        if [ "$verdict" != pass ] && [ "$keep" = 1 ]; then
+            say "kept the clone \"$clone\" at $host; delete it with: $utmctl delete \"$clone\""
+        else
+            "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
+            "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+        fi
+    fi
+    if [ "$verdict" = pass ]; then
+        say "PASS  ($results)"
+    else
+        say "FAIL${failed_at:+ at: $failed_at}  ($results)"
+        [ "$status" != 0 ] || status=1
+    fi
+    exit "$status"
+}
+trap finish EXIT
+
+say "build the signed app"
+failed_at="building the app"
+./Scripts/bundle.sh > "$results/bundle.log" 2>&1 || { tail -5 "$results/bundle.log" >&2; exit 1; }
+grep -q "data protection keychain" "$results/bundle.log" || { echo "the app was built without the run tool's profile" >&2; exit 1; }
+
+say "build the tests"
+failed_at="building the tests"
+derived="$PWD/.build/ui-test/derived"
+(cd UITests && xcodegen generate --quiet &&
+    xcodebuild build-for-testing -project PBSMackupUITests.xcodeproj -scheme PBSMackupUITests \
+        -destination "platform=macOS" -derivedDataPath "$derived") > "$results/build-tests.log" 2>&1 ||
+    { grep -E "error" "$results/build-tests.log" | head -20 >&2; exit 1; }
+
+# The non-secret parameters go into a copy of the test run file; the token never does.
+stage="$results/stage"
+mkdir -p "$stage"
+ditto "$derived/Build/Products" "$stage/Products"
+testrun="$(ls "$stage/Products"/*.xctestrun | head -1)"
+for pair in "UITEST_REPOSITORY=$repository" "UITEST_NAMESPACE=$namespace" "UITEST_BACKUP_NAME=$backup_name" "UITEST_BUNDLE_ID=$bundle_id" \
+    "UITEST_BREAK=${PBS_MACKUP_UITEST_BREAK:-}"; do
+    plutil -replace "PBSMackupUITests.TestingEnvironmentVariables.${pair%%=*}" -string "${pair#*=}" "$testrun"
+done
+ditto -c -k --keepParent "$stage/Products" "$stage/products.zip"
+ditto -c -k --keepParent .build/PBSMackup.app "$stage/app.zip"
+
+if [ -z "$host" ]; then
+    say "clone and start the VM"
+    failed_at="starting the VM"
+    "$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+    clone="$base-$stamp"
+    "$utmctl" clone "$base" --name "$clone"
+    "$utmctl" start "$clone"
+    for _ in $(seq 60); do
+        host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+        [ -z "$host" ] || break
+        sleep 5
+    done
+    [ -n "$host" ] || { echo "the clone got no address within 5 minutes" >&2; exit 1; }
+fi
+
+say "wait for the desktop of $user@$host"
+failed_at="reaching the test Mac"
+uid=""
+for _ in $(seq 60); do
+    # Logged in at the screen, with the Dock up: the desktop session is there.
+    uid="$(vm 'test "$(stat -f %Su /dev/console)" = "$(id -un)" && pgrep -xq Dock && id -u' 2>/dev/null || true)"
+    [ -z "$uid" ] || break
+    sleep 5
+done
+[ -n "$uid" ] || { echo "no desktop session of $user on $host within 5 minutes" >&2; exit 1; }
+vm 'sudo -n true' || { echo "$user needs sudo without a password on the test Mac" >&2; exit 1; }
+vm 'sw_vers -productVersion; xcodebuild -version | head -1' > "$results/test-mac.txt"
+
+say "install the app"
+failed_at="installing the app"
+vm "rm -rf $remote && mkdir -p $remote"
+scp "${ssh_options[@]}" -q "$stage/app.zip" "$stage/products.zip" "$user@$host:$remote/"
+vm "pkill -x PBSMackup; sudo -n rm -rf /Applications/PBSMackup.app && sudo -n ditto -x -k $remote/app.zip /Applications && ditto -x -k $remote/products.zip $remote"
+vm "codesign --verify --deep --strict /Applications/PBSMackup.app"
+# The display has to be awake for clicks and screenshots.
+vm "caffeinate -u -t 5" || true
+desktop "open /Applications/PBSMackup.app"
+
+say "hand over the token"
+failed_at="handing over the token"
+token | desktop pbcopy
+[ "$(desktop pbpaste | wc -c | tr -d ' ')" -gt 0 ] || { echo "the token did not reach the test Mac's pasteboard (is --token-from right?)" >&2; exit 1; }
+
+say "run the tests ($tests)"
+failed_at="running the tests"
+set +e
+desktop "xcodebuild test-without-building -xctestrun $remote/Products/$(basename "$testrun") -destination platform=macOS \
+    -resultBundlePath $remote/result.xcresult ${only[*]}" > "$results/xcodebuild.log" 2>&1
+tests_status=$?
+set -e
+# Whatever the tests did with it, the pasteboard doesn't keep the token.
+desktop "pbcopy < /dev/null" || true
+grep -E "^Test Case .* (passed|failed|skipped)" "$results/xcodebuild.log" | sed 's/^/   /' || true
+
+say "collect the evidence"
+vm "cd $remote && tar -cf - result.xcresult" 2>/dev/null | tar -xf - -C "$results" || echo "no result bundle" >&2
+"$here/collect" "$user@$host" "$uid" "$bundle_id" "$results" || echo "collecting the evidence failed" >&2
+
+first_failure="$(sed -n 's/^Test Case .-\[PBSMackupUITests\.\(.*\)\]. failed.*/\1/p' "$results/xcodebuild.log" | head -1)"
+if [ "$tests_status" != 0 ]; then
+    failed_at="${first_failure:-running the tests (see xcodebuild.log)}"
+    # The journeys' own steps are the activities at the top level: four spaces before "t =".
+    step="$(sed -n '/error: -\[PBSMackupUITests/q;p' "$results/xcodebuild.log" | sed -n 's/^    t = *[0-9.]*s \([^ ].*\)/\1/p' | grep -v -e '^Start Test' -e '^Set Up$' -e '^Tear Down$' | tail -1 || true)"
+    grep -m3 -E "error: -\[PBSMackupUITests" "$results/xcodebuild.log" | sed 's/^/   /' || true
+    [ -z "$step" ] || failed_at="$failed_at, step: $step"
+fi
+
+checks=0
+if [ "$tests" = journeys ]; then
+    say "check the run tool's logs"
+    "$here/check-logs" "$results/logs" "$results/expected-runs.txt" | tee "$results/log-check.txt" || { checks=1; [ "$tests_status" != 0 ] || failed_at="the log check"; }
+fi
+
+say "search the evidence for the token"
+# The stage holds no secret, and no need to search the copies of the app and the tests.
+rm -rf "$stage"
+"$here/search-token" "$results" --token-from "$token_from" || { checks=1; failed_at="the token search: the evidence holds the token"; }
+
+if [ "$cleanup" = 1 ] && [ "$tests" = journeys ]; then
+    say "delete the run's backups on the server"
+    "$here/server-cleanup" --repository "$repository" --namespace "$namespace" --token-from "$token_from" "$backup_name" ||
+        { checks=1; [ "$tests_status" != 0 ] || failed_at="deleting the run's backups on the server"; }
+fi
+
+[ "$tests_status" = 0 ] && [ "$checks" = 0 ] && verdict="pass"
+exit 0

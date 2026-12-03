@@ -17,6 +17,11 @@ test:
 test-snapshots:
     PBS_MACKUP_SNAPSHOT_TESTS=1 swift test
 
+# Test the signed app through its UI on a fresh copy of the base VM (see Scripts/ui-test/README.md)
+[positional-arguments]
+ui-test *args:
+    ./Scripts/ui-test/run "$@"
+
 # Build and sign .build/PBSMackup.app
 bundle:
     ./Scripts/bundle.sh

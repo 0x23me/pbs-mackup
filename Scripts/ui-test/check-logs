@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Checks the run tool's logs of a UI test run against the backups the tests started.
+#
+#   check-logs <logs folder> <expected runs file>
+#
+# The expected runs file has one line per backup a test started and waited for: "success" or
+# "cancelled". The check fails when
+#   - a log ends in "run failed", or in no outcome at all
+#   - a successful run checked a file that was not identical, or checked none
+#   - there are fewer successful or cancelled runs than the tests started
+# Runs the app started by itself in between (its schedule) are held to the same rules.
+set -uo pipefail
+logs="$1"; expected="$2"
+bad=0
+fail() { echo "FAIL: $*"; bad=1; }
+
+success=0; cancelled=0
+shopt -s nullglob
+for log in "$logs"/*.log; do
+    name="$(basename "$log")"
+    outcome="$(grep -E '^run (success|skipped|cancelled|failed)' "$log" | tail -1)"
+    case "$outcome" in
+        "run success"*)
+            success=$((success + 1))
+            checked="$(grep -c '^checked ' "$log")"
+            differing="$(grep '^checked ' "$log" | grep -vc ': identical$')"
+            if [ "$differing" != 0 ]; then
+                fail "$name: a checked file was not identical:"
+                grep '^checked ' "$log" | grep -v ': identical$' | sed 's/^/      /'
+            elif [ "$checked" = 0 ]; then
+                fail "$name: the run checked no file"
+            else
+                echo "ok:   $name: success, $checked files checked, all identical"
+            fi ;;
+        "run cancelled"*) cancelled=$((cancelled + 1)); echo "ok:   $name: cancelled" ;;
+        "run skipped"*) echo "ok:   $name: skipped" ;;
+        "run failed"*) fail "$name: $outcome" ;;
+        *) fail "$name: the log has no outcome" ;;
+    esac
+done
+
+want_success="$(grep -c '^success$' "$expected" 2>/dev/null || true)"
+want_cancelled="$(grep -c '^cancelled$' "$expected" 2>/dev/null || true)"
+[ "$success" -ge "${want_success:-0}" ] || fail "the tests started ${want_success} backups that should succeed, the logs show $success"
+[ "$cancelled" -ge "${want_cancelled:-0}" ] || fail "the tests cancelled ${want_cancelled} backups, the logs show $cancelled"
+[ "$((success + cancelled))" -gt 0 ] || fail "no backup ran"
+[ "$bad" = 0 ] && echo "log check passed: $success successful, $cancelled cancelled"
+exit "$bad"

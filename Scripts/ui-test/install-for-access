@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Helps with the one step of the base VM that needs a person: Full Disk Access for the app.
+# Start the base VM in UTM first.
+#
+#   install-for-access            copies .build/PBSMackup.app into the base VM and opens it
+#   install-for-access --remove   quits and removes the app and what it stored, and shuts the
+#                                 VM down. macOS keeps the permission.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+name="${PBS_MACKUP_UITEST_BASE:-mackup-uitest-base}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+id="${PBS_MACKUP_BUNDLE_ID:-me.0x23.pbs-mackup}"
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+host="$("$utmctl" ip-address "$name" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+[ -n "$host" ] || { echo "\"$name\" has no address: start it in UTM and wait for its desktop" >&2; exit 1; }
+options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${options[@]}" "$user@$host" "$@"; }
+
+if [ "${1:-}" = --remove ]; then
+    vm "pkill -x PBSMackup; sleep 1
+        for job in scheduled manual helper; do launchctl bootout gui/\$(id -u)/$id.\$job 2>/dev/null; done
+        sudo -n rm -rf /Applications/PBSMackup.app ~/Library/Group\ Containers/*.$id ~/Library/Application\ Support/pbs-mackup
+        defaults delete $id 2>/dev/null
+        sudo -n shutdown -h now" || true
+    echo "removed the app; \"$name\" is shutting down"
+    exit 0
+fi
+
+[ -d .build/PBSMackup.app ] || { echo "no .build/PBSMackup.app: build the signed app first (just bundle)" >&2; exit 1; }
+zip="$(mktemp -d)/app.zip"
+ditto -c -k --keepParent .build/PBSMackup.app "$zip"
+scp "${options[@]}" -q "$zip" "$user@$host:/tmp/app.zip"
+rm -rf "$(dirname "$zip")"
+vm 'sudo -n rm -rf /Applications/PBSMackup.app && sudo -n ditto -x -k /tmp/app.zip /Applications && rm /tmp/app.zip
+    sudo -n launchctl asuser $(id -u) sudo -n -u $(id -un) open /Applications/PBSMackup.app'
+echo "PBS Mackup is open in \"$name\". In the VM: its menu, \"Open Full Disk Access Settings\", turn on PBS Mackup."
+echo "Then run: $0 --remove"
