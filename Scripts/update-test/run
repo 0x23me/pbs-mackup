@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Checks that the pinned Sparkle installs what Scripts/appcast.swift signs, and refuses what was
+# changed afterwards. Run it after changing sparkle.version or the script (`just update-test`).
+#
+# It builds a small app (Probe.swift) twice, as version 1.0 and 2.0, with Sparkle embedded and
+# set up the way bundle.sh does for the real app: signed feed required, archive checked before
+# unpacking. A key made for this run signs a feed for 2.0. Then, each time from a fresh copy:
+#
+#   1. 1.0 checks the feed, and must end up replaced by 2.0, which Sparkle starts;
+#   2. one byte of the feed is changed: 1.0 must refuse it and stay;
+#   3. one byte of the zip is changed: 1.0 must refuse it and stay;
+#   4. the feed names a version that needs a newer macOS than this Mac has: 1.0 must not
+#      offer it.
+#
+# Sparkle downloads only over HTTP(S), so a web server on this Mac alone (127.0.0.1) serves the
+# feed and the zip while the test runs.
+#
+# Everything stays in .build/update-test, except what Sparkle keeps for the probe's bundle ID in
+# ~/Library (settings, cache), which is removed at the end. Nothing here touches PBS Mackup.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+./Scripts/sparkle.sh
+id=me.0x23.pbs-mackup.update-probe
+work="$PWD/.build/update-test"
+rm -rf "$work"
+mkdir -p "$work/build"
+clean() {
+    pkill -f "$work/.*UpdateProbe" 2>/dev/null || true
+    defaults delete "$id" 2>/dev/null || true
+    rm -rf "$HOME/Library/Caches/$id" "$HOME/Library/HTTPStorages/$id"
+}
+server=""
+trap 'clean; [ -z "$server" ] || kill "$server" 2>/dev/null || true' EXIT
+
+# Serves $work/served on a free port of 127.0.0.1 and writes the port to $work/port.
+mkdir -p "$work/served"
+/usr/bin/python3 - "$work/served" "$work/port" <<'SERVER' &
+import functools, http.server, sys
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *arguments):
+        pass
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=sys.argv[1])) as server:
+    with open(sys.argv[2], "w") as file:
+        file.write(str(server.server_address[1]))
+    server.serve_forever()
+SERVER
+server=$!
+for _ in $(seq 50); do [ -s "$work/port" ] && break; sleep 0.1; done
+[ -s "$work/port" ] || { echo "the web server for the test did not start" >&2; exit 1; }
+served="http://127.0.0.1:$(cat "$work/port")"
+
+appcast=(swift Scripts/appcast.swift)
+public="$("${appcast[@]}" key --output "$work/private-key" | sed -n 's/^public key[^:]*: //p')"
+[ -n "$public" ] || { echo "no key was made" >&2; exit 1; }
+
+xcrun swiftc -O -o "$work/build/UpdateProbe" -F .build/sparkle -framework Sparkle \
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks Scripts/update-test/Probe.swift
+
+# probe VERSION CHECKS [MINIMUM MACOS]: $work/build/VERSION/UpdateProbe.app
+probe() {
+    local app="$work/build/$1/UpdateProbe.app" minimum="${3:-15.0}"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks"
+    cp "$work/build/UpdateProbe" "$app/Contents/MacOS/"
+    local sparkle="$app/Contents/Frameworks/Sparkle.framework"
+    ditto .build/sparkle/Sparkle.framework "$sparkle"
+    local code
+    code="$sparkle/Versions/$(readlink "$sparkle/Versions/Current")"
+    rm -rf "$code/XPCServices" "$sparkle/XPCServices"
+    cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>${id}</string>
+  <key>CFBundleName</key><string>Update Probe</string>
+  <key>CFBundleExecutable</key><string>UpdateProbe</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>$1</string>
+  <key>CFBundleShortVersionString</key><string>$1</string>
+  <key>LSMinimumSystemVersion</key><string>${minimum}</string>
+  <key>LSUIElement</key><true/>
+  <key>ProbeChecks</key><$2/>
+  <key>SUFeedURL</key><string>${served}/appcast.xml</string>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>SUPublicEDKey</key><string>${public}</string>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
+  <key>SUEnableSystemProfiling</key><false/>
+  <key>SUEnableAutomaticChecks</key><false/>
+</dict></plist>
+PLIST
+    # Ad hoc, in bundle.sh's order. Without the hardened runtime: it lets a program load only
+    # libraries of its own team, and an ad hoc signature has no team.
+    codesign --force --sign - "$code/Autoupdate" 2>/dev/null
+    codesign --force --sign - "$code/Updater.app" 2>/dev/null
+    codesign --force --sign - "$sparkle" 2>/dev/null
+    codesign --force --sign - "$app" 2>/dev/null
+    codesign --verify --deep --strict "$app"
+}
+probe 1.0 true
+probe 2.0 false
+# For a macOS nobody has yet. The feed takes the minimum from the app, as it does for a release.
+probe 3.0 false 99.0
+
+# The release's steps: zip the app, sign zip and feed.
+printf 'What is new.\n' > "$work/notes.md"
+for version in 2.0 3.0; do
+    signed="$work/signed"; [ "$version" = 2.0 ] || signed="$work/signed-for-newer-macos"
+    mkdir -p "$signed"
+    ditto -c -k --sequesterRsrc --keepParent "$work/build/$version/UpdateProbe.app" "$signed/UpdateProbe-$version.zip"
+    "${appcast[@]}" sign --zip "$signed/UpdateProbe-$version.zip" --url "$served/UpdateProbe-$version.zip" \
+        --notes "$work/notes.md" --public-key "$public" --output "$signed/appcast.xml" < "$work/private-key" > /dev/null
+done
+rm "$work/private-key"
+
+# Changes the byte at OFFSET of FILE to another one, keeping the length.
+change() {
+    local old; old="$(dd if="$1" bs=1 skip="$2" count=1 2>/dev/null | xxd -p)"
+    local new=41; [ "$old" != 41 ] || new=42
+    printf "\\x$new" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+}
+
+# attempt NAME: a fresh 1.0 in $work/NAME checks what is in $work/served. Prints its log once
+# the new version has started or the old one has said why there is none.
+attempt() {
+    local folder="$work/$1"
+    rm -rf "$folder"; mkdir -p "$folder"
+    ditto "$work/build/1.0/UpdateProbe.app" "$folder/UpdateProbe.app"
+    clean
+    "$folder/UpdateProbe.app/Contents/MacOS/UpdateProbe" &
+    local probe=$! waited=0
+    # Done when the new version has logged its launch, or the old one has said why not.
+    until grep -q -e '^launched 2.0$' -e '^refused: ' -e '^nothing newer' "$folder/probe.log" 2>/dev/null; do
+        sleep 1; waited=$((waited + 1))
+        [ -f "$folder/probe.log" ] || [ "$waited" -lt 10 ] || { echo "$1: the probe did not start" >&2; exit 1; }
+        [ "$waited" -lt 150 ] || { echo "$1: nothing happened in 150 seconds" >&2; cat "$folder/probe.log" >&2 || true; exit 1; }
+    done
+    # Not a bare `wait`: the web server is a child too and never ends.
+    wait "$probe" 2>/dev/null || true
+    sed 's/^/    /' "$folder/probe.log"
+}
+installed() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$work/$1/UpdateProbe.app/Contents/Info.plist"; }
+failed() { echo "FAILED: $1" >&2; exit 1; }
+
+echo "1. a feed and a zip as signed"
+rm -rf "$work/served"/*; cp "$work/signed"/* "$work/served/"
+attempt as-signed
+grep -q '^launched 2.0$' "$work/as-signed/probe.log" || failed "Sparkle did not install and start 2.0"
+[ "$(installed as-signed)" = 2.0 ] || failed "the app in place is still $(installed as-signed)"
+
+echo "2. one byte of the feed changed"
+rm -rf "$work/served"/*; cp "$work/signed"/* "$work/served/"
+# Inside the signed part: the first character of the item's title.
+at="$(grep -b -o '<title>2.0' "$work/served/appcast.xml" | head -1 | cut -d: -f1)"
+change "$work/served/appcast.xml" "$((at + 7))"
+! cmp -s "$work/served/appcast.xml" "$work/signed/appcast.xml" || failed "the feed was not changed"
+attempt changed-feed
+grep -q '^refused: ' "$work/changed-feed/probe.log" || failed "Sparkle did not refuse the changed feed"
+! grep -q -e '^found' -e '^launched 2.0$' "$work/changed-feed/probe.log" || failed "Sparkle offered an update from a changed feed"
+[ "$(installed changed-feed)" = 1.0 ] || failed "the app was replaced from a changed feed"
+
+echo "3. one byte of the zip changed"
+rm -rf "$work/served"/*; cp "$work/signed"/* "$work/served/"
+change "$work/served/UpdateProbe-2.0.zip" "$(($(stat -f %z "$work/served/UpdateProbe-2.0.zip") / 2))"
+! cmp -s "$work/served/UpdateProbe-2.0.zip" "$work/signed/UpdateProbe-2.0.zip" || failed "the zip was not changed"
+attempt changed-zip
+grep -q '^refused: ' "$work/changed-zip/probe.log" || failed "Sparkle did not refuse the changed zip"
+! grep -q -e '^ready to install' -e '^launched 2.0$' "$work/changed-zip/probe.log" || failed "Sparkle went on with a changed zip"
+[ "$(installed changed-zip)" = 1.0 ] || failed "the app was replaced by a changed zip"
+
+echo "4. a version that needs a newer macOS"
+rm -rf "$work/served"/*; cp "$work/signed-for-newer-macos"/* "$work/served/"
+grep -q '<sparkle:minimumSystemVersion>99.0<' "$work/served/appcast.xml" || failed "the feed doesn't name the newer macOS"
+attempt newer-macos
+grep -q '^nothing newer' "$work/newer-macos/probe.log" || failed "Sparkle did not pass over the version for a newer macOS"
+! grep -q -e '^found' -e '^launched 3.0$' "$work/newer-macos/probe.log" || failed "Sparkle offered a version this macOS can't run"
+[ "$(installed newer-macos)" = 1.0 ] || failed "the app was replaced by a version for a newer macOS"
+
+echo "passed: Sparkle $(cat sparkle.version) installs what Scripts/appcast.swift signs, refuses a changed feed or zip, and passes over a version for a newer macOS"

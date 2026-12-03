@@ -33,6 +33,8 @@ the place to start.
   it would turn away; an `encryption-key.json` is the key of a command that was given none.
   A file of that kind in your own home folder, left by a `proxmox-backup-client` you used
   yourself, is not read by the app.
+- `Sparkle.framework`, in `Contents/Frameworks`: installs the app's updates
+  ([Updates](updates.md)). Only the menu bar app loads it; the run tool and the client don't.
 
 ## Files
 

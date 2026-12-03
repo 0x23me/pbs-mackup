@@ -59,6 +59,9 @@ final class RestoreModel: ObservableObject {
     }
     /// A restore is running or awaiting its last step; the form is hidden.
     var underWay: Bool { state != nil }
+    /// An update is being checked for, waits, or is downloaded, so the helper wasn't allowed:
+    /// the logout at the end of a restore would install it under the helper.
+    @Published var updateWaits = false
 
     /// Re-reads daemon and permission status; on open and on return from System Settings.
     func refresh() async {
@@ -82,6 +85,13 @@ final class RestoreModel: ObservableObject {
     /// Registers the restore daemon and opens Login Items for approval; `refresh` picks up the
     /// result when the user returns.
     func allowHelper() {
+        // Checked and registered in one turn on the main thread, where Sparkle also starts its
+        // checks: from here on every check is refused (`Updater.updater(_:mayPerform:)`).
+        guard Activity.restoreMayBegin(updateSession: Updater.shared.sessionInProgress) else {
+            updateWaits = true
+            return
+        }
+        updateWaits = false
         do { try RestoreModel.daemon.register() } catch {
             if RestoreModel.daemon.status != .requiresApproval { message = "The restore helper could not be registered: \(error.localizedDescription)" }
         }
@@ -141,6 +151,13 @@ final class RestoreModel: ObservableObject {
 
     func restore() async {
         message = ""
+        // Again here: the helper may have been allowed before an update turned up, while its
+        // approval in System Settings was still open.
+        guard Activity.restoreMayBegin(updateSession: Updater.shared.sessionInProgress) else {
+            updateWaits = true
+            return
+        }
+        updateWaits = false
         await work {
             var request = request
             request.snapshot = chosen
@@ -318,6 +335,8 @@ enum RestoreDaemon {
 
 struct RestoreView: View {
     @StateObject private var model = RestoreModel()
+    /// For what an update that holds the restore back waits for.
+    @ObservedObject private var updater = Updater.shared
     /// Canned state for `--render restore`; skips the restore helper.
     var preview: RestoreState? = nil
 
@@ -371,6 +390,22 @@ struct RestoreView: View {
                 permission("Restore helper", done: model.helper == .enabled,
                            detail: model.helper == .requiresApproval ? "Turn on PBS Mackup under Login Items." : "Restores as root while you stay logged in. Removed when you finish.") {
                     Button(model.helper == .requiresApproval ? "Open Settings…" : "Allow…") { model.allowHelper() }
+                        .accessibilityIdentifier("restore.allowHelper")
+                }
+                if model.updateWaits {
+                    // What to do depends on what the update waits for, which changes while
+                    // this is shown.
+                    let update = UpdateBeforeRestore.make(hold: updater.hold)
+                    HStack(alignment: .top, spacing: 10) {
+                        Text(update.text).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("restore.updateWaits")
+                        Spacer()
+                        switch update.offer {
+                        case .show: Button("Show Update…") { updater.check() }.accessibilityIdentifier("restore.showUpdate")
+                        case .install: Button("Install Update Now") { updater.installHeldBack() }.accessibilityIdentifier("restore.installUpdate")
+                        case nil: EmptyView()
+                        }
+                    }
                 }
             } header: {
                 Text("Permissions")

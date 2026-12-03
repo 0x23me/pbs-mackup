@@ -29,7 +29,7 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var suggestions: [Suggestions.Suggestion] = []
     @Published var expanded: Set<String> = []
     @Published var tab = Tab.backup
-    enum Tab { case backup, server, key, beta }
+    enum Tab { case backup, server, key, beta, updates }
     @Published var status: SetupStatus?
     @Published var fullDiskAccess = FullDiskAccess.granted
     /// Beta: the Mac Settings layer, see `Config.macSettings`.
@@ -135,6 +135,7 @@ final class SettingsModel: ObservableObject {
         case "key": tab = .key
         case "beta": tab = .beta
         case "beta-on": tab = .beta; macSettings = true; loginItems = .granted
+        case "updates": tab = .updates
         default: break
         }
         #endif
@@ -425,6 +426,8 @@ struct SettingsView: View {
                 .tabItem { Text("Encryption Key") }.tag(SettingsModel.Tab.key)
             betaTab
                 .tabItem { Text("Beta Features") }.tag(SettingsModel.Tab.beta)
+            UpdatesTab(updater: .shared, restoring: FullRestore.underWay)
+                .tabItem { Text("Updates") }.tag(SettingsModel.Tab.updates)
         }
         .padding(.top, 10)
         .frame(minWidth: 900, idealWidth: 940, minHeight: 620, idealHeight: 700)

@@ -5,17 +5,25 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
+# Fetch the pinned Sparkle framework into .build/sparkle (does nothing if it is there)
+sparkle:
+    ./Scripts/sparkle.sh
+
 # Build all products (debug)
-build:
+build: sparkle
     swift build
 
 # Run unit tests
-test:
+test: sparkle
     swift test
 
 # Run tests including real APFS snapshot tests (needs Full Disk Access)
-test-snapshots:
+test-snapshots: sparkle
     PBS_MACKUP_SNAPSHOT_TESTS=1 swift test
+
+# Update a small test app through the pinned Sparkle, with a feed our script signs
+update-test: sparkle
+    ./Scripts/update-test/run
 
 # Test the signed app through its UI on a fresh copy of the base VM (see Scripts/ui-test/README.md)
 [positional-arguments]

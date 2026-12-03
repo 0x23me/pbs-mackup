@@ -1,16 +1,27 @@
 import Foundation
+import os
 import PBSMackupKit
 
 /// Anything that needs the token or the key goes through pbs-mackup-run, which owns the Keychain
 /// items; the app never reads them. Calls go over the helper job's XPC connection, where macOS
 /// checks both ends' code signatures.
 enum RunTool {
+    /// Calls in flight. An update isn't installed under one: the relaunch would end, for
+    /// example, a restore of files from the Backups window.
+    static var inFlight: Int { counter.withLock { $0 } }
+    private static let counter = OSAllocatedUnfairLock(initialState: 0)
+
     /// Runs one run-tool command, with `input` as its stdin, and returns its output.
     static func call(_ arguments: [String], input: Data? = nil) async throws -> Data {
+        counter.withLock { $0 += 1 }
+        defer {
+            counter.withLock { $0 -= 1 }
+            DispatchQueue.main.async { Updater.shared.activityChanged() }
+        }
         #if DEBUG
-        try await start(arguments, input: input)
+        return try await start(arguments, input: input)
         #else
-        try await ask(arguments, input: input)
+        return try await ask(arguments, input: input)
         #endif
     }
 

@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Tests the real app updating itself, on a fresh copy of the UI test's base VM, and ends with
+# pass or fail. Scripts/ui-test/README.md says what the host and the base VM need; this uses
+# the same VM, token and test project.
+#
+#   Scripts/update-test/vm [--keep] [--base <name>]
+#
+# It builds the app four times, as versions 9.0.0 to 9.0.3, with updates on, a key made for
+# this run, and a feed on the test Mac itself (http://127.0.0.1:8123). 9.0.0 is installed; the
+# others are signed with Scripts/appcast.swift and served one at a time. Then, through the UI:
+# the first two journeys of the UI test set the app up and make a backup, and UpdateTests goes
+# through the question at the second launch, the row in the menu, an install that waits for a
+# backup, a quit that waits for one, and the app being replaced under a running backup.
+#
+#   PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE, PBS_MACKUP_UITEST_TOKEN_FROM
+#                                the server to test against (required, see
+#                                Scripts/ui-test/README.md, "The server")
+#   PBS_MACKUP_RUN_TOOL_PROFILE  the run tool's provisioning profile (required, see bundle.sh)
+#   PBS_MACKUP_CLIENT            another client binary (see bundle.sh)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../.."
+base="mackup-uitest-base"; keep=0
+repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_NAMESPACE:-}"
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --keep) keep=1; shift ;;
+        --base) base="$2"; shift 2 ;;
+        -h|--help) sed -n '2,21s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+[ -n "$repository" ] && [ -n "$namespace" ] && [ -n "$token_from" ] || {
+    echo "name the server to test against: PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM (see Scripts/ui-test/README.md, \"The server\")" >&2; exit 2; }
+[ -n "${PBS_MACKUP_RUN_TOOL_PROFILE:-}" ] || {
+    echo "the test runs the release build: name the run tool's provisioning profile in PBS_MACKUP_RUN_TOOL_PROFILE" >&2; exit 2; }
+
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+versions=(9.0.0 9.0.1 9.0.2 9.0.3)
+port=8123
+stamp="$(date +%Y%m%d-%H%M%S)"
+backup_name="uitest-$stamp"
+results="$PWD/.build/update-vm/$stamp"
+remote="/tmp/pbs-mackup-update"
+bundle_id="me.0x23.pbs-mackup"
+mkdir -p "$results"
+exec > >(tee "$results/run.log") 2>&1
+clone=""; host=""; verdict="fail"; failed_at=""
+
+say() { printf '\n== %s\n' "$*"; }
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
+desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
+token() { bash -c "$token_from"; }
+
+finish() {
+    status=$?
+    trap - EXIT
+    if [ -n "$clone" ]; then
+        if [ "$verdict" != pass ] && [ "$keep" = 1 ]; then
+            say "kept the clone \"$clone\" at $host; delete it with: $utmctl delete \"$clone\""
+        else
+            "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
+            "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+        fi
+    fi
+    if [ "$verdict" = pass ]; then say "PASS  ($results)"; else say "FAIL${failed_at:+ at: $failed_at}  ($results)"; [ "$status" != 0 ] || status=1; fi
+    exit "$status"
+}
+trap finish EXIT
+
+# The host must not doze off while the VM works.
+caffeinate -dimsu -w $$ &
+
+say "build the app as ${versions[*]}"
+failed_at="building the app"
+stage="$results/stage"
+mkdir -p "$stage/releases"
+public="$(swift Scripts/appcast.swift key --output "$stage/private-key" | sed -n 's/^public key[^:]*: //p')"
+[ -n "$public" ] || { echo "no key was made" >&2; exit 1; }
+for version in "${versions[@]}"; do
+    PBS_MACKUP_VERSION="$version" PBS_MACKUP_UPDATES=1 PBS_MACKUP_SPARKLE_PUBLIC_KEY="$public" \
+        PBS_MACKUP_FEED_URL="http://127.0.0.1:$port/appcast.xml" ./Scripts/bundle.sh > "$results/bundle-$version.log" 2>&1 ||
+        { tail -5 "$results/bundle-$version.log" >&2; exit 1; }
+    grep -q "data protection keychain" "$results/bundle-$version.log" || { echo "the app was built without the run tool's profile" >&2; exit 1; }
+    if [ "$version" = "${versions[0]}" ]; then
+        ditto -c -k --keepParent .build/PBSMackup.app "$stage/app.zip"
+    else
+        mkdir "$stage/releases/$version"
+        ditto -c -k --sequesterRsrc --keepParent .build/PBSMackup.app "$stage/releases/$version/PBSMackup-$version.zip"
+        printf 'What is new in **%s**:\n\n- a test of the update\n' "$version" > "$stage/notes.md"
+        swift Scripts/appcast.swift sign --zip "$stage/releases/$version/PBSMackup-$version.zip" \
+            --url "http://127.0.0.1:$port/PBSMackup-$version.zip" --notes "$stage/notes.md" --public-key "$public" \
+            --output "$stage/releases/$version/appcast.xml" < "$stage/private-key" > /dev/null
+    fi
+done
+rm "$stage/private-key"
+
+say "build the tests"
+failed_at="building the tests"
+derived="$PWD/.build/update-vm/derived"
+(cd UITests && xcodegen generate --quiet &&
+    xcodebuild build-for-testing -project PBSMackupUITests.xcodeproj -scheme PBSMackupUITests \
+        -destination "platform=macOS" -derivedDataPath "$derived") > "$results/build-tests.log" 2>&1 ||
+    { grep -E "error" "$results/build-tests.log" | head -20 >&2; exit 1; }
+ditto "$derived/Build/Products" "$stage/Products"
+testrun="$(ls "$stage/Products"/*.xctestrun | head -1)"
+for pair in "UITEST_REPOSITORY=$repository" "UITEST_NAMESPACE=$namespace" "UITEST_BACKUP_NAME=$backup_name" "UITEST_BUNDLE_ID=$bundle_id" \
+    "UITEST_BREAK=" "UITEST_UPDATE_ROOT=$remote" "UITEST_UPDATE_VERSIONS=${versions[*]}"; do
+    plutil -replace "PBSMackupUITests.TestingEnvironmentVariables.${pair%%=*}" -string "${pair#*=}" "$testrun"
+done
+ditto -c -k --keepParent "$stage/Products" "$stage/products.zip"
+tar -cf "$stage/releases.tar" -C "$stage" releases
+
+say "clone and start the VM"
+failed_at="starting the VM"
+"$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+# Not a name the UI test's own runs use: those delete what they find under theirs.
+clone="mackup-update-test-$stamp"
+"$utmctl" clone "$base" --name "$clone"
+"$utmctl" start "$clone"
+for _ in $(seq 60); do
+    host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+    [ -z "$host" ] || break
+    sleep 5
+done
+[ -n "$host" ] || { echo "the clone got no address within 5 minutes" >&2; exit 1; }
+
+say "wait for the desktop of $user@$host"
+failed_at="reaching the test Mac"
+uid=""
+for _ in $(seq 60); do
+    uid="$(vm 'test "$(stat -f %Su /dev/console)" = "$(id -un)" && pgrep -xq Dock && id -u' 2>/dev/null || true)"
+    [ -z "$uid" ] || break
+    sleep 5
+done
+[ -n "$uid" ] || { echo "no desktop session of $user on $host within 5 minutes" >&2; exit 1; }
+
+say "install ${versions[0]} and serve the updates"
+failed_at="installing the app"
+vm "rm -rf $remote && mkdir -p $remote/served"
+scp "${ssh_options[@]}" -q "$stage/app.zip" "$stage/products.zip" "$stage/releases.tar" "$user@$host:$remote/"
+vm "pkill -x PBSMackup; sudo -n rm -rf /Applications/PBSMackup.app && sudo -n ditto -x -k $remote/app.zip /Applications && sudo -n chown -R $user /Applications/PBSMackup.app && ditto -x -k $remote/products.zip $remote && tar -xf $remote/releases.tar -C $remote"
+vm "codesign --verify --deep --strict /Applications/PBSMackup.app"
+# The feed: a web server for this Mac alone. Its log shows what the app asked for.
+vm "cd $remote/served && nohup /usr/bin/python3 -m http.server --bind 127.0.0.1 $port > $remote/server.log 2>&1 < /dev/null &"
+# Python's first start on a fresh Mac takes a while.
+for _ in $(seq 30); do
+    answer="$(vm "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/" || true)"
+    [ "$answer" != 200 ] || break
+    sleep 2
+done
+[ "$answer" = 200 ] || { echo "the web server on the test Mac did not start" >&2; vm "cat $remote/server.log" >&2; exit 1; }
+vm "caffeinate -u -t 5" || true
+desktop "open /Applications/PBSMackup.app"
+
+say "hand over the token"
+failed_at="handing over the token"
+token | desktop pbcopy
+[ "$(desktop pbpaste | wc -c | tr -d ' ')" -gt 0 ] || { echo "the token did not reach the test Mac's pasteboard" >&2; exit 1; }
+
+say "run the tests"
+failed_at="running the tests"
+set +e
+desktop "xcodebuild test-without-building -xctestrun $remote/Products/$(basename "$testrun") -destination platform=macOS \
+    -resultBundlePath $remote/result.xcresult -only-testing:PBSMackupUITests/JourneyTests/test1SetUp \
+    -only-testing:PBSMackupUITests/JourneyTests/test2BackUpAndCheck -only-testing:PBSMackupUITests/UpdateTests" > "$results/xcodebuild.log" 2>&1
+tests_status=$?
+set -e
+desktop "pbcopy < /dev/null" || true
+grep -E "^Test Case .* (passed|failed|skipped)" "$results/xcodebuild.log" | sed 's/^/   /' || true
+
+say "collect the evidence"
+vm "cd $remote && tar -cf - result.xcresult" 2>/dev/null | tar -xf - -C "$results" || echo "no result bundle" >&2
+./Scripts/ui-test/collect "$user@$host" "$uid" "$bundle_id" "$results" || echo "collecting the evidence failed" >&2
+vm "cat $remote/server.log" > "$results/server.log" 2>/dev/null || true
+vm "defaults read $bundle_id" > "$results/preferences.txt" 2>/dev/null || true
+vm "/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/PBSMackup.app/Contents/Info.plist" > "$results/installed-version.txt" 2>/dev/null || true
+if [ "$tests_status" != 0 ]; then
+    failed_at="$(sed -n 's/^Test Case .-\[PBSMackupUITests\.\(.*\)\]. failed.*/\1/p' "$results/xcodebuild.log" | head -1)"
+    grep -m3 -E "error: -\[PBSMackupUITests" "$results/xcodebuild.log" | sed 's/^/   /' || true
+fi
+
+checks=0
+say "what the app asked the feed's server for"
+# Nothing but the feed and the zips it names.
+sed -n 's/.*"\(GET [^"]*\)".*/\1/p' "$results/server.log" | sort | uniq -c | sed 's/^/   /'
+if sed -n 's/.*"GET \([^ ]*\) .*/\1/p' "$results/server.log" | grep -v -E '^/((appcast\.xml|PBSMackup-[0-9.]+\.zip))?$' | grep -q .; then
+    checks=1; [ "$tests_status" != 0 ] || failed_at="the app asked the feed's server for something else"
+fi
+
+say "search the evidence for the token"
+rm -rf "$stage"
+./Scripts/ui-test/search-token "$results" --token-from "$token_from" || { checks=1; failed_at="the token search: the evidence holds the token"; }
+
+say "delete the run's backups on the server"
+# Said, not counted as a failure of the update: a token that may only add backups can't.
+./Scripts/ui-test/server-cleanup --repository "$repository" --namespace "$namespace" --token-from "$token_from" "$backup_name" ||
+    echo "left on the server: the backup group host/$backup_name in $namespace"
+
+[ "$tests_status" = 0 ] && [ "$checks" = 0 ] && verdict="pass"
+exit 0

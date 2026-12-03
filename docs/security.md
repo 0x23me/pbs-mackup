@@ -35,3 +35,13 @@
   version ran on a Mac you don't trust, make a new key.
 - Not from anything that has Full Disk Access or is root, and not from a program you let in
   when macOS asks.
+- What the app turns into when it [updates itself](updates.md): it takes an update only from a
+  feed and a zip that carry a signature made with the project's update key. For installed
+  copies that key alone decides: Sparkle, which installs the update, checks this signature and
+  not who code-signed the new app or whether Apple notarized it. So the key is kept away from
+  everything else. In the release workflow only one job has it, only in a run for a release's
+  tag that the owner approved, and that job signs nothing but the zip the build made, after
+  checking the app in it for the project's Developer ID signature and its notarization ticket.
+  Someone who had the Developer ID certificate but not this key could not get an update
+  accepted. Someone who had this key and could put files on the project's GitHub releases
+  could. Not from that.

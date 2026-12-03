@@ -1,8 +1,8 @@
-# On a pushed tag vX.Y.Z (must match VERSION): build, sign and notarize, attach the zip to GitHub
-# release vX.Y.Z, and push the cask to 0x23me/homebrew-tap. An annotated tag's message becomes
-# the release notes.
+# On a pushed tag vX.Y.Z (must match VERSION): build, sign and notarize, sign the update feed,
+# attach the zip and the feed to GitHub release vX.Y.Z, and push the cask to 0x23me/homebrew-tap.
+# An annotated tag's message becomes the release notes, on GitHub and in the app's update window.
 #
-# Four jobs on separate runners, because anything a job's code leaves running can tamper with
+# Five jobs on separate runners, because anything a job's code leaves running can tamper with
 # that job's later steps. All run on Blacksmith (GitHub's macOS runners often stay queued):
 #
 # `tests` is test.yml; `build` waits for it to pass.
@@ -14,11 +14,24 @@
 # `build` holds the signing secrets. Runs only this repo's scripts and Swift code plus Apple's
 #   tools: installs nothing, builds no third-party code, never executes the client. Verifies the
 #   SHA-256, bundles and signs. Reads version and client commit from its own checkout. Read-only.
+#   Before the secrets arrive it downloads one third-party archive, Sparkle's release, checks it
+#   against sparkle.sha256 and unpacks the prebuilt framework (Scripts/sparkle.sh). The app
+#   links that framework and the job signs it with the rest of the bundle; nothing of it is
+#   built or executed here.
+# `appcast` holds the key that signs updates, and nothing else. For installed copies that key
+#   decides what gets installed: Sparkle accepts any archive it signs, whoever code-signed it.
+#   So the job signs a feed only for the zip `build` made, after checking it against its
+#   SHA-256 and checking that the app in it carries this project's Developer ID signature and a
+#   notarization ticket (Scripts/feed.sh). Runs only this repo's scripts plus Apple's tools.
+#   Read-only. The key is a secret of the environment `updates`, not of the repository: every
+#   workflow run in the repository can read a repository secret, from any branch. The
+#   environment lets in only runs for a tag v*, after its reviewer has approved
+#   (docs/updates.md).
 # `publish` runs none of the above and is the only job with write access.
 #
 # Actions are pinned to commit SHAs, not movable tags.
 #
-# Secrets (all for `build` except TAP_TOKEN, for `publish`):
+# Secrets (for `build`, except SPARKLE_PRIVATE_KEY for `appcast` and TAP_TOKEN for `publish`):
 #   DEVELOPER_ID_CERTIFICATE           Developer ID Application cert + key, .p12, base64
 #   DEVELOPER_ID_CERTIFICATE_PASSWORD  password of that .p12
 #   NOTARY_KEY                         App Store Connect API key, contents of AuthKey_….p8
@@ -26,6 +39,9 @@
 #   RUN_TOOL_PROFILE                   run tool's Developer ID provisioning profile
 #                                      (<bundle ID>.tool, Keychain Sharing) for the cert above,
 #                                      base64 -i ….provisionprofile. Required.
+#   SPARKLE_PRIVATE_KEY                private key for updates, as `swift Scripts/appcast.swift key`
+#                                      wrote it, stored in the environment `updates`
+#                                      (docs/updates.md). Required.
 #   TAP_TOKEN                          token that can push to 0x23me/homebrew-tap; without it the
 #                                      cask is only kept as a run artifact
 name: Release
@@ -186,6 +202,12 @@ jobs:
             cat client/built-with.txt
           } | tee pbs-mackup/dist/built-with.txt
 
+      # Before any secret is on this runner. bundle.sh calls the script again and finds the
+      # framework in place.
+      - name: Fetch the pinned Sparkle framework
+        working-directory: pbs-mackup
+        run: ./Scripts/sparkle.sh
+
       - name: Import the signing certificate
         env:
           CERTIFICATE: ${{ secrets.DEVELOPER_ID_CERTIFICATE }}
@@ -211,6 +233,8 @@ jobs:
         working-directory: pbs-mackup
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          # Where the app looks for updates and the cask downloads from.
+          PBS_MACKUP_REPOSITORY: ${{ github.repository }}
           NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
           PBS_MACKUP_NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           PBS_MACKUP_NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
@@ -239,8 +263,51 @@ jobs:
           path: pbs-mackup/dist/
           if-no-files-found: error
 
-  publish:
+  appcast:
     needs: build
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 15
+    environment: updates
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+
+      # feed.sh refuses a zip that is not what `build` signed and notarized, and a private key
+      # that doesn't go with the public key in the app. The key is taken out of the environment
+      # first, so nothing this step starts inherits it; it reaches feed.sh through a pipe.
+      - name: Sign the update feed
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          PBS_MACKUP_REPOSITORY: ${{ github.repository }}
+        run: |
+          key="$SPARKLE_PRIVATE_KEY"
+          unset SPARKLE_PRIVATE_KEY
+          [ -n "$key" ] || { echo "::error::no SPARKLE_PRIVATE_KEY secret in the environment updates, see docs/updates.md"; exit 1; }
+          # The checkout made a plain tag of an annotated one; fetch it again for its message.
+          git fetch --depth=1 origin "+refs/tags/v$VERSION:refs/tags/v$VERSION"
+          export PBS_MACKUP_RELEASE_NOTES="$RUNNER_TEMP/notes.md"
+          : > "$PBS_MACKUP_RELEASE_NOTES"
+          if [ "$(git cat-file -t "v$VERSION")" = tag ]; then
+            git tag -l --format='%(contents)' "v$VERSION" > "$PBS_MACKUP_RELEASE_NOTES"
+          fi
+          printf '%s\n' "$key" | ./Scripts/feed.sh "$VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appcast
+          path: dist/appcast.xml
+          if-no-files-found: error
+
+  publish:
+    needs: [build, appcast]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
@@ -255,6 +322,13 @@ jobs:
           name: release
           path: dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appcast
+          path: dist
+
+      # The feed goes up in the same call as the zip it names, so the latest release never has
+      # one without the other.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -272,7 +346,7 @@ jobs:
             sed 's/^/- /' dist/built-with.txt
           } > "$RUNNER_TEMP/notes.md"
           gh release create "v$VERSION" --verify-tag --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            "dist/PBSMackup-$VERSION.zip" "dist/PBSMackup-$VERSION.zip.sha256"
+            "dist/PBSMackup-$VERSION.zip" "dist/PBSMackup-$VERSION.zip.sha256" dist/appcast.xml
 
       - name: Update the Homebrew tap
         env:

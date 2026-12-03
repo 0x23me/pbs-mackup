@@ -17,11 +17,13 @@ just install
 just backup
 just test
 just test-snapshots
+just update-test
 ```
 
 `run` builds, signs and starts the app from `.build`, `install` puts it into `/Applications`,
 `backup` does one run from the terminal. `test-snapshots` adds the run tool's tests, which
-take and mount real APFS snapshots. The other tests also run on GitHub for every push to `main`
+take and mount real APFS snapshots. `update-test` updates a small test app through Sparkle
+([Updates](updates.md#sparkle-itself)). The other tests also run on GitHub for every push to `main`
 and every pull request (`.github/workflows/test.yml`); they need no client and no server.
 `Package.swift` asks for the same macOS version as the app.
 

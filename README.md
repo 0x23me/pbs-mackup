@@ -84,12 +84,16 @@ The Backups window has snapshots on the left and folders on the right. Restore a
 folder you pick or to where it was. Right-click a file for its versions. Command-F searches the
 names of the whole snapshot.
 
+The app [updates itself](docs/updates.md) if you let it. It asks first, and it never installs
+an update while a backup or a restore is running.
+
 ## More
 
 - [Setting it up](docs/setup.md): each tab in detail, coming from an older version, removing it.
 - [Getting things back](docs/restore.md): a whole Mac after losing it, Mac Settings (beta),
   restoring on Linux.
 - [What is protected](docs/security.md), and from whom.
+- [Updates](docs/updates.md): what the app checks, when an install waits, the key that signs them.
 - [Reference](docs/reference.md): the parts, the files, the run tool, when a run reads everything.
 - [Building](docs/building.md).
 

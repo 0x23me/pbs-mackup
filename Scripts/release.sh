@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds, signs and notarizes VERSION into dist/: PBSMackup-VERSION.zip, its .sha256, and the
-# Homebrew cask (dist/pbs-mackup.rb, copy into the tap's Casks folder).
+# Homebrew cask (dist/pbs-mackup.rb, copy into the tap's Casks folder). The app is built with
+# in-app updates on; Scripts/feed.sh then signs the feed for the zip (dist/appcast.xml), which
+# belongs on the GitHub release next to it.
 # Notarization: an App Store Connect API key if PBS_MACKUP_NOTARY_KEY is set to its .p8 (plus
 # PBS_MACKUP_NOTARY_KEY_ID and PBS_MACKUP_NOTARY_ISSUER; used by the release workflow), else the
 # notarytool keychain profile PBS_MACKUP_NOTARY_PROFILE (default "pbs-mackup"), created once with:
@@ -20,7 +22,7 @@ fi
 repository="${PBS_MACKUP_REPOSITORY:-0x23me/pbs-mackup}"
 [ -n "${PBS_MACKUP_RUN_TOOL_PROFILE:-}" ] || {
     echo "a release needs the run tool's provisioning profile: name it in PBS_MACKUP_RUN_TOOL_PROFILE" >&2; exit 1; }
-PBS_MACKUP_VERSION="$version" ./Scripts/bundle.sh
+PBS_MACKUP_VERSION="$version" PBS_MACKUP_UPDATES=1 PBS_MACKUP_REPOSITORY="$repository" ./Scripts/bundle.sh
 app=.build/PBSMackup.app
 id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
 # Team ID names the group container, which the cask's zap stanza removes.
@@ -38,6 +40,8 @@ ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 (cd dist && shasum -a 256 "PBSMackup-$version.zip" > "PBSMackup-$version.zip.sha256")
 sha="$(cut -d' ' -f1 "dist/PBSMackup-$version.zip.sha256")"
 
+# The shell fills in the variables below, and would also run anything between backticks or in
+# \$( ): keep both out of the cask's text, comments included.
 cat > dist/pbs-mackup.rb <<CASK
 cask "pbs-mackup" do
   version "$version"
@@ -48,6 +52,8 @@ cask "pbs-mackup" do
   desc "Home folder backups to a Proxmox Backup Server"
   homepage "https://github.com/$repository"
 
+  # The app updates itself, so "brew upgrade" leaves it alone unless asked with --greedy.
+  auto_updates true
   depends_on arch: :arm64
   depends_on macos: :sequoia
 
@@ -77,8 +83,10 @@ cask "pbs-mackup" do
       ],
       trash:  [
         "~/Library/Application Support/pbs-mackup",
+        "~/Library/Caches/$id",
         "~/Library/Caches/pbs-mackup",
         "~/Library/Group Containers/$team.$id",
+        "~/Library/HTTPStorages/$id",
         "~/Library/Preferences/$id.plist",
       ]
 
@@ -89,3 +97,4 @@ end
 CASK
 echo "notarized: $zip"
 echo "cask:      dist/pbs-mackup.rb"
+echo "next:      ./Scripts/feed.sh $version < the private key for updates, then attach dist/appcast.xml to the release"

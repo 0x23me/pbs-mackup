@@ -12,8 +12,21 @@
 #                                the app and keeps the token and key in the data protection
 #                                keychain, out of reach of other developers' apps. Without it,
 #                                the run tool sits in Contents/MacOS and uses the login keychain.
+#   PBS_MACKUP_UPDATES           1: the app updates itself through Sparkle (release.sh sets it).
+#                                Without it the app has no feed and no key, starts no updater
+#                                and contacts nobody; that absence is the only thing that keeps
+#                                a development build from replacing itself with a release.
+#   PBS_MACKUP_REPOSITORY        GitHub repository whose latest release holds the update feed
+#                                (default 0x23me/pbs-mackup; release.sh uses it for the cask too)
+#   PBS_MACKUP_FEED_URL          another feed, for testing an update. Sparkle reads only HTTP(S);
+#                                http://127.0.0.1:<port>/… serves one from this Mac
+#   PBS_MACKUP_SPARKLE_PUBLIC_KEY  another key to check updates with, for testing
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The public half of the key that signs updates (docs/updates.md). Every installed copy accepts
+# only feeds and archives signed with the private half, so this never changes without the steps
+# described there.
+sparkle_public_key="9a6p2HCB3YinSztXrXo2ZDcNktb0jTdQjdtDI3Fcwpg="
 identity="${PBS_MACKUP_SIGN_IDENTITY:-Developer ID Application}"
 id="${PBS_MACKUP_BUNDLE_ID:-me.0x23.pbs-mackup}"
 version="${PBS_MACKUP_VERSION:-$(cat VERSION)}"
@@ -36,12 +49,48 @@ foreign="$(otool -L "$client" | tail -n +2 | awk '{print $1}' | grep -v -e '^/us
 [ -z "$foreign" ] || { echo "the client loads libraries a Mac does not have by itself:" >&2; echo "$foreign" >&2; exit 1; }
 ! otool -l "$client" | grep -q LC_RPATH || { echo "the client has a library search path" >&2; exit 1; }
 
+# Update settings for Info.plist; empty without PBS_MACKUP_UPDATES. Checked before building.
+updates=""
+if [ "${PBS_MACKUP_UPDATES:-}" = 1 ]; then
+    feed="${PBS_MACKUP_FEED_URL:-https://github.com/${PBS_MACKUP_REPOSITORY:-0x23me/pbs-mackup}/releases/latest/download/appcast.xml}"
+    key="${PBS_MACKUP_SPARKLE_PUBLIC_KEY:-$sparkle_public_key}"
+    [ "$(printf '%s' "$key" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" = 32 ] || {
+        echo "a build with updates needs the public key that checks them: 32 bytes in base64, in sparkle_public_key above or PBS_MACKUP_SPARKLE_PUBLIC_KEY (docs/updates.md)" >&2; exit 1; }
+    # HTTPS, or plain HTTP from this Mac itself for a test. Also nothing that would need
+    # escaping in the Info.plist below.
+    feed_pattern='^(https://|http://(127\.0\.0\.1|localhost)(:[0-9]+)?/)[^[:space:]<>&"]+$'
+    [[ "$feed" =~ $feed_pattern ]] || { echo "the update feed is not an HTTPS URL: $feed" >&2; exit 1; }
+    local_feed=""
+    # macOS lets an app load plain HTTP only if it says so, here for this Mac alone.
+    [[ "$feed" != http://* ]] || local_feed="
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>"
+    # The feed must be signed and is never accepted unsigned, also not after failing for a while
+    # (interval 0). The archive is checked against its signature before it is unpacked. Sparkle
+    # sends no system profile. Left out on purpose: SUEnableAutomaticChecks, SUAutomaticallyUpdate
+    # and SUAllowsAutomaticUpdates, so that Sparkle asks the owner at the second launch and
+    # keeps the answers.
+    updates="<key>SUFeedURL</key><string>${feed}</string>
+  <key>SUPublicEDKey</key><string>${key}</string>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
+  <key>SUEnableSystemProfiling</key><false/>${local_feed}"
+fi
+
+./Scripts/sparkle.sh
 swift build -c release
 bin="$(swift build -c release --show-bin-path)"
 app=".build/PBSMackup.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources" "$app/Contents/Library/LaunchAgents" "$app/Contents/Library/LaunchDaemons"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Resources" "$app/Contents/Library/LaunchAgents" "$app/Contents/Library/LaunchDaemons" "$app/Contents/Frameworks"
 cp "$bin/PBSMackup" "$app/Contents/MacOS/"
+# Sparkle, which the app links (Package.swift). ditto keeps the framework's links. Its XPC
+# services are for sandboxed apps; this one is not, so they stay out.
+sparkle="$app/Contents/Frameworks/Sparkle.framework"
+ditto .build/sparkle/Sparkle.framework "$sparkle"
+sparkle_code="$sparkle/Versions/$(readlink "$sparkle/Versions/Current")"
+rm -rf "$sparkle_code/XPCServices" "$sparkle/XPCServices"
+cp .build/sparkle/LICENSE "$app/Contents/Resources/Sparkle-LICENSE"
 helpers="$app/Contents/Helpers"
 cp "$client" "$helpers/proxmox-backup-client"
 # The run tool. A keychain access group needs a provisioning profile, and macOS looks for it in
@@ -95,6 +144,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>PBS Mackup records the apps that open at login with each backup and adds them back after a restore, and logs you out at the end of a restore from a backup, so that your restored home folder can take the place of this one.</string>
+  ${updates}
 </dict></plist>
 PLIST
 
@@ -222,6 +272,12 @@ codesign --force --options runtime --timestamp --sign "$identity" -i "${id}.clie
 # the rename; never reuse ".tool" for a build that does that. Profile and launchd jobs use this
 # name too. $run is the tool or its bundle; nested code is signed before the app.
 codesign --force --options runtime --timestamp --sign "$identity" -i "${id}.tool" $tool_group "$run"
+# Sparkle's own code, inside out and without the app's entitlements: the program that installs
+# an update, the app that shows its progress, then the framework. Signed by the same team as the
+# app, the installer may swap the old app for the new one in one step.
+codesign --force --options runtime --timestamp --sign "$identity" "$sparkle_code/Autoupdate"
+codesign --force --options runtime --timestamp --sign "$identity" "$sparkle_code/Updater.app"
+codesign --force --options runtime --timestamp --sign "$identity" "$sparkle"
 app_entitlements="--entitlements .build/app.entitlements"
 codesign --force --options runtime --timestamp --sign "$identity" $app_entitlements "$app"
 codesign --verify --deep --strict "$app"

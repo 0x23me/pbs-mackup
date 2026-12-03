@@ -138,6 +138,27 @@ private func failing(intervalMinutes: Int, forMinutes span: Int) -> (runs: [Int]
     sleeper.waitUntilExit()
     #expect(!Running.isProcess(pid, program: "sleep", startedBy: Date()))
 
+    // An update replaces the app under a run and deletes the old bundle: the run tool keeps
+    // running without a file, and must still count as live, or the updated app would stop it.
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("gone-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let copy = folder.appendingPathComponent("pbs-mackup-run")
+    try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: copy)
+    let orphan = Process()
+    orphan.executableURL = copy
+    orphan.arguments = ["30"]
+    try orphan.run()
+    defer { orphan.terminate() }
+    #expect(Running.isProcess(orphan.processIdentifier, program: "pbs-mackup-run", startedBy: Date()))
+    try FileManager.default.removeItem(at: copy)
+    #expect(Running.isProcess(orphan.processIdentifier, program: "pbs-mackup-run", startedBy: Date()))
+    #expect(!Running.isProcess(orphan.processIdentifier, program: "proxmox-backup-client", startedBy: Date()))
+    #expect(!Running.isProcess(orphan.processIdentifier, program: "pbs-mackup-run", startedBy: Date().addingTimeInterval(-3600)))
+    orphan.terminate()
+    orphan.waitUntilExit()
+    #expect(!Running.isProcess(orphan.processIdentifier, program: "pbs-mackup-run", startedBy: Date()))
+
     // `kill(pid, 0)` alone isn't enough: it succeeds for this test process too.
     let mine = Running(pid: getpid(), start: Date(), trigger: .manual, progress: Progress(step: .preparing, updated: Date()))
     #expect(kill(mine.pid, 0) == 0)

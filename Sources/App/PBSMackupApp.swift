@@ -17,6 +17,7 @@ enum Main {
 }
 
 struct PBSMackupApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var model = StatusModel()
 
     var body: some Scene {
@@ -48,6 +49,22 @@ struct PBSMackupApp: App {
             if let request { LoginItemsView(request: request) }
         }
         .windowResizability(.contentSize)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Sparkle installs a downloaded update when the app quits. If a backup is running then,
+    /// the quit waits for it (see `Activity.defersQuit`), unless macOS is logging out, restarting
+    /// or shutting down.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Updater.shared.defersQuit(bySystem: AppDelegate.quitIsBySystem(NSAppleEventManager.shared().currentAppleEvent)) ? .terminateCancel : .terminateNow
+    }
+
+    /// Whether a quit event comes from a logout, restart or shutdown. macOS says why it asks an
+    /// app to quit; a quit from the menu or the Dock has no reason.
+    static func quitIsBySystem(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let reason = event?.attributeDescriptor(forKeyword: kAEQuitReason)?.enumCodeValue else { return false }
+        return [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown].contains(reason)
     }
 }
 
@@ -103,6 +120,9 @@ final class StatusModel: ObservableObject {
     private var configWritten: Date?
     @Published var agent = ""
     @Published var fullDiskAccess = FullDiskAccess.granted
+    /// A full restore is under way (see `FullRestore.underWay`), as of the last look.
+    @Published var restoring = false
+    private var restoreAsked = Date.distantPast
     private var watchers: [FolderWatcher] = []
     private var timer: Timer?
 
@@ -115,10 +135,14 @@ final class StatusModel: ObservableObject {
             Paths.emptyPreview()
         }
         #if DEBUG
-        if Shot.request == nil { registerJobs() }
+        let launched = Shot.request == nil
         #else
-        registerJobs()
+        let launched = true
         #endif
+        if launched {
+            registerJobs()
+            startUpdater()
+        }
         // Config lives in the support folder; state and pause files in the guarded folder (the
         // same folder in debug builds). Watching both triggers reloads. The timer catches what
         // causes no folder event: Full Disk Access toggled, three days without a backup, a run
@@ -150,7 +174,32 @@ final class StatusModel: ObservableObject {
         }
         let access = FullDiskAccess.granted
         if access != fullDiskAccess { fullDiskAccess = access }
+        // Asked of launchd, so not with every step of a backup's progress. The menu reloads
+        // when it opens; what decides about an update asks afresh.
+        if Updater.shared.enabled, Date().timeIntervalSince(restoreAsked) > 10 {
+            restoreAsked = Date()
+            let restore = FullRestore.underWay
+            if restore != restoring { restoring = restore }
+        }
+        // A run that ended lets jobs be registered that waited for it, and an update be installed.
+        if jobsWait && !going { registerJobs() }
+        Updater.shared.activityChanged()
         notify()
+    }
+
+    /// Starts Sparkle (in a release build) and tells it how to find out what the app is doing.
+    private func startUpdater() {
+        let updater = Updater.shared
+        updater.activity = {
+            Activity(backup: State.load().running?.isLive == true, restore: FullRestore.underWay, helperCalls: RunTool.inFlight,
+                     windows: NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel) })
+        }
+        // A closed window may be what an automatic install waited for. Asked a moment later,
+        // when the window is gone from the list.
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { _ in
+            DispatchQueue.main.async { updater.activityChanged() }
+        }
+        updater.start()
     }
 
     /// Notifies when backups keep failing or none succeeded in three days. Sent notices are
@@ -196,6 +245,10 @@ final class StatusModel: ObservableObject {
 
     // MARK: Actions
 
+    /// A job that carries backup runs still has to be registered again, once the run that is
+    /// in progress has ended; `reload` tries again.
+    private var jobsWait = false
+
     /// Registers the bundled launchd jobs (`Identity.jobs`): scheduled backups, manual backups,
     /// and the XPC helper.
     func registerJobs() {
@@ -203,21 +256,32 @@ final class StatusModel: ObservableObject {
         // when the app moved (e.g. build folder -> /Applications) or was replaced by another build.
         let plists = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
         let built = Bundle.main.executableURL.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.modificationDate] as? Date }
-        var registered = Bundle.main.bundlePath + "\n" + "\(built?.timeIntervalSince1970 ?? 0)"
-        for job in Identity.jobs {
-            registered += "\n" + ((try? String(contentsOf: plists.appendingPathComponent("\(job).plist"), encoding: .utf8)) ?? "")
-        }
         let defaults = UserDefaults.standard
-        let changed = defaults.string(forKey: "registeredJob") != registered
-        defaults.set(registered, forKey: "registeredJob")
+        // One record for all jobs is what the app kept before; each job has its own now.
+        defaults.removeObject(forKey: "registeredJob")
+        let running = State.load().running?.isLive == true
+        jobsWait = false
         for job in Identity.jobs {
+            let plist = (try? String(contentsOf: plists.appendingPathComponent("\(job).plist"), encoding: .utf8)) ?? ""
+            let current = Bundle.main.bundlePath + "\n" + "\(built?.timeIntervalSince1970 ?? 0)" + "\n" + plist
+            let key = "registeredJob.\(job)"
             let service = SMAppService.agent(plistName: "\(job).plist")
-            if service.status == .enabled, changed { try? service.unregister() }
-            if changed || service.status != .enabled {
+            let step = JobRegistration.step(recorded: defaults.string(forKey: key), current: current, enabled: service.status == .enabled,
+                                            carriesRuns: job != Identity.helperLabel, running: running)
+            switch step {
+            case .leave:
+                break
+            case .wait:
+                jobsWait = true
+            case .register, .replace:
+                if step == .replace { try? service.unregister() }
                 // Ignore the error if the job ends up enabled anyway.
                 do { try service.register() } catch {
                     if service.status != .enabled { agent = "The backup job could not be registered: \(error.localizedDescription)" }
                 }
+                // Recorded only now: a record written before would make the next launch think
+                // a job is registered that an interruption kept from being registered.
+                if service.status == .enabled { defaults.set(current, forKey: key) }
             }
             if service.status == .requiresApproval { agent = "Allow PBS Mackup under Login Items in System Settings." }
         }
@@ -257,8 +321,25 @@ final class StatusModel: ObservableObject {
     }
 }
 
+/// Whether and how to register one launchd job again. Registering a job again stops what it
+/// runs, so the two jobs that carry backup runs wait for a run in progress. That matters after
+/// an update that replaced the app under a run. The helper doesn't wait: nothing of the new app
+/// works without it, and the app starts no update while a call to it is in flight.
+enum JobRegistration {
+    enum Step: Equatable { case leave, register, replace, wait }
+
+    /// `recorded` is what the app noted when it last registered the job, `current` the same for
+    /// this build: where the app is, when it was built, and the job's definition.
+    static func step(recorded: String?, current: String, enabled: Bool, carriesRuns: Bool, running: Bool) -> Step {
+        if recorded == current { return enabled ? .leave : .register }
+        if !enabled { return .register }
+        return carriesRuns && running ? .wait : .replace
+    }
+}
+
 struct StatusMenu: View {
     @ObservedObject var model: StatusModel
+    @ObservedObject var updater = Updater.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -312,6 +393,17 @@ struct StatusMenu: View {
                     NSApp.activate(ignoringOtherApps: true)
                 }
                 MenuRow(id: "openLog", title: "Open Log", symbol: "doc.text", opens: true) { model.openLog() }.disabled(model.log == nil)
+                if updater.enabled {
+                    if let row = updater.row {
+                        // Opens Sparkle's window for the update that waits. Nothing to choose
+                        // while its install is held back or the app is about to quit for it.
+                        MenuRow(id: "updateAvailable", title: row.title, symbol: "arrow.down.circle.fill", trailing: row.trailing, opens: updater.hold == nil && !updater.quitDeferred) {
+                            updater.check()
+                        }.disabled(updater.hold != nil || updater.quitDeferred)
+                    }
+                    MenuRow(id: "checkForUpdates", title: "Check for Updates…", symbol: "arrow.down.circle", opens: true) { updater.check() }
+                        .disabled(!updater.canCheck || model.restoring || updater.hold != nil || updater.quitDeferred)
+                }
                 MenuRow(id: "quit", title: "Quit", symbol: "power") { NSApp.terminate(nil) }
             }
             .padding(6)

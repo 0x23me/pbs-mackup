@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# A whole-home restore with updates on, in a fresh copy of the UI test's base VM. Not one run
+# from start to PASS like Scripts/update-test/vm: the restore logs the user out, which ends the
+# session the tests run in, and nothing but a person can log in again. So this goes one step at
+# a time.
+#
+#   restore start           builds the app as 9.0.0 and 9.0.1 with updates on, clones and starts
+#                           the VM, installs 9.0.0 and serves an empty feed
+#   restore step <n>        runs step n of RestoreUpdateTests (UITests/Sources) on the VM;
+#                           step 0 only takes a picture of the screen, and "step tree" also
+#                           lists what System Settings and the system's password box show
+#   restore age             makes the update check due in the restored home folder, as it is
+#                           after restoring a backup that is older than a day
+#   restore vm <command>    runs a command on the test Mac
+#   restore end             collects the evidence, then stops and deletes the VM
+#
+# The steps, in this order:
+#   1 set up, whole home folder      2 agree to update checks
+#       -> person, if the menu says Full Disk Access is off: turn it on for PBS Mackup. A
+#          backup of the whole home folder hangs on macOS's folder questions without it, and a
+#          restore doesn't start.
+#   3 back up
+#   4 an update waits: the restore doesn't begin; Remind Me Later; allow the helper
+#   5 turn on PBS Mackup under Login Items, find backups, restore, up to "Log out to finish"
+#   6 a check that is due doesn't run, and Check for Updates can't be chosen
+#   age, then 7 Log Out (the step ends with the session: no verdict)
+#       -> person: log in again at the VM's login window (Return; the password is empty).
+#          macOS takes no made-up key presses there, and a restart instead would throw away
+#          the token and key the helper holds.
+#   8 the restore window is back, the secrets are stored, nothing was checked
+#   9 Finish
+#   10 Check for Updates finds the update again, installs it, and a backup runs
+#
+# The tests answer macOS's password boxes themselves (Login Items, the administrator's go-ahead
+# for Find Backups and Finish) with the empty password of the test Mac's account, and confirm
+# the logout. The web server's log tells what the app asked the feed for: nothing between the
+# restore's start and Finish.
+#
+#   PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE, PBS_MACKUP_UITEST_TOKEN_FROM
+#                                the server to test against (required, see
+#                                Scripts/ui-test/README.md, "The server")
+#   PBS_MACKUP_RUN_TOOL_PROFILE  the run tool's provisioning profile (required for start)
+#   PBS_MACKUP_CLIENT            another client binary (see bundle.sh)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../.."
+base="${PBS_MACKUP_UITEST_BASE:-mackup-uitest-base}"
+repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_NAMESPACE:-}"
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+versions=(9.0.0 9.0.1)
+port=8123
+remote="/tmp/pbs-mackup-update"
+bundle_id="me.0x23.pbs-mackup"
+work="$PWD/.build/update-vm/restore"
+state="$work/state"
+steps=(test00Look test01SetUp test02AgreeToChecks test03BackUp test04AnUpdateHoldsTheRestoreBack test05FindAndRestore
+    test06ADueCheckDoesNotRun test07LogOut test08AfterLoggingInAgain test09Finish test10UpdatesWorkAgain)
+# These paste the API token: it is put on the test Mac's pasteboard first.
+with_token=" 1 5 "
+
+say() { printf '\n== %s\n' "$*"; }
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
+desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
+token() { bash -c "$token_from"; }
+# For the commands that talk to the server or search for its token.
+server() {
+    [ -n "$repository" ] && [ -n "$namespace" ] && [ -n "$token_from" ] || {
+        echo "name the server to test against: PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM (see Scripts/ui-test/README.md, \"The server\")" >&2; exit 2; }
+}
+load() {
+    [ -f "$state" ] || { echo "no run in progress: begin with $0 start" >&2; exit 2; }
+    # shellcheck disable=SC1090
+    . "$state"
+}
+
+start() {
+    server
+    [ -n "${PBS_MACKUP_RUN_TOOL_PROFILE:-}" ] || {
+        echo "the test runs the release build: name the run tool's provisioning profile in PBS_MACKUP_RUN_TOOL_PROFILE" >&2; exit 2; }
+    [ ! -f "$state" ] || { echo "a run is in progress ($state): end it with $0 end" >&2; exit 2; }
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    results="$work/$stamp"; stage="$results/stage"
+    mkdir -p "$stage/releases"
+
+    say "build the app as ${versions[*]}"
+    public="$(swift Scripts/appcast.swift key --output "$stage/private-key" | sed -n 's/^public key[^:]*: //p')"
+    [ -n "$public" ] || { echo "no key was made" >&2; exit 1; }
+    for version in "${versions[@]}"; do
+        PBS_MACKUP_VERSION="$version" PBS_MACKUP_UPDATES=1 PBS_MACKUP_SPARKLE_PUBLIC_KEY="$public" \
+            PBS_MACKUP_FEED_URL="http://127.0.0.1:$port/appcast.xml" ./Scripts/bundle.sh > "$results/bundle-$version.log" 2>&1 ||
+            { tail -5 "$results/bundle-$version.log" >&2; exit 1; }
+        grep -q "data protection keychain" "$results/bundle-$version.log" || { echo "the app was built without the run tool's profile" >&2; exit 1; }
+        if [ "$version" = "${versions[0]}" ]; then
+            ditto -c -k --keepParent .build/PBSMackup.app "$stage/app.zip"
+        else
+            mkdir "$stage/releases/$version"
+            ditto -c -k --sequesterRsrc --keepParent .build/PBSMackup.app "$stage/releases/$version/PBSMackup-$version.zip"
+            printf 'What is new in **%s**:\n\n- a test of the update\n' "$version" > "$stage/notes.md"
+            swift Scripts/appcast.swift sign --zip "$stage/releases/$version/PBSMackup-$version.zip" \
+                --url "http://127.0.0.1:$port/PBSMackup-$version.zip" --notes "$stage/notes.md" --public-key "$public" \
+                --output "$stage/releases/$version/appcast.xml" < "$stage/private-key" > /dev/null
+        fi
+    done
+    rm "$stage/private-key"
+    tar -cf "$stage/releases.tar" -C "$stage" releases
+
+    say "clone and start the VM"
+    "$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+    # Not a name the UI test's own runs use: those delete what they find under theirs.
+    clone="mackup-restore-test-$stamp"
+    "$utmctl" clone "$base" --name "$clone"
+    "$utmctl" start "$clone"
+    host=""
+    for _ in $(seq 60); do
+        host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+        [ -z "$host" ] || break
+        sleep 5
+    done
+    [ -n "$host" ] || { echo "the clone got no address within 5 minutes" >&2; exit 1; }
+    uid=""
+    for _ in $(seq 60); do
+        uid="$(vm 'test "$(stat -f %Su /dev/console)" = "$(id -un)" && pgrep -xq Dock && id -u' 2>/dev/null || true)"
+        [ -z "$uid" ] || break
+        sleep 5
+    done
+    [ -n "$uid" ] || { echo "no desktop session of $user on $host within 5 minutes" >&2; exit 1; }
+    printf 'stamp=%q\nresults=%q\nclone=%q\nhost=%q\nuid=%q\nbackup_name=%q\n' "$stamp" "$results" "$clone" "$host" "$uid" "uitest-$stamp" > "$state"
+
+    say "install ${versions[0]} and serve an empty feed"
+    vm "rm -rf $remote && mkdir -p $remote/served"
+    scp "${ssh_options[@]}" -q "$stage/app.zip" "$stage/releases.tar" "$user@$host:$remote/"
+    vm "pkill -x PBSMackup; sudo -n rm -rf /Applications/PBSMackup.app && sudo -n ditto -x -k $remote/app.zip /Applications && sudo -n chown -R $user /Applications/PBSMackup.app && tar -xf $remote/releases.tar -C $remote"
+    vm "codesign --verify --deep --strict /Applications/PBSMackup.app"
+    serve
+    rm -rf "$stage"
+    vm "caffeinate -u -t 5" || true
+    desktop "open /Applications/PBSMackup.app"
+    say "the VM \"$clone\" is up at $host; go on with: $0 step 1"
+}
+
+# The feed: a web server for the test Mac alone, outside the desktop session so that it outlives
+# the logout. Its log shows what the app asked for.
+serve() {
+    vm "pgrep -f 'http.server --bind 127.0.0.1 $port' > /dev/null || { cd $remote/served && nohup /usr/bin/python3 -m http.server --bind 127.0.0.1 $port >> $remote/server.log 2>&1 < /dev/null & }"
+    for _ in $(seq 30); do
+        answer="$(vm "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$port/" || true)"
+        [ "$answer" != 200 ] || return 0
+        sleep 2
+    done
+    echo "the web server on the test Mac did not start" >&2; exit 1
+}
+
+step() {
+    server
+    load
+    number="$1"
+    if [ "$number" = tree ]; then name="${TREE_TEST:-test00Tree}"; else name="${steps[$number]}"; fi
+    out="$results/step-$number-$(date +%H%M%S)"; mkdir -p "$out"
+    caffeinate -dimsu -w $$ &
+    derived="$PWD/.build/update-vm/derived"
+    (cd UITests && xcodegen generate --quiet &&
+        xcodebuild build-for-testing -project PBSMackupUITests.xcodeproj -scheme PBSMackupUITests \
+            -destination "platform=macOS" -derivedDataPath "$derived") > "$out/build-tests.log" 2>&1 ||
+        { grep -E "error" "$out/build-tests.log" | head -20 >&2; exit 1; }
+    rm -rf "$out/Products"; ditto "$derived/Build/Products" "$out/Products"
+    testrun="$(ls "$out/Products"/*.xctestrun | head -1)"
+    for pair in "UITEST_REPOSITORY=$repository" "UITEST_NAMESPACE=$namespace" "UITEST_BACKUP_NAME=$backup_name" "UITEST_BUNDLE_ID=$bundle_id" \
+        "UITEST_BREAK=" "UITEST_UPDATE_ROOT=$remote" "UITEST_UPDATE_VERSIONS=${versions[*]}"; do
+        plutil -replace "PBSMackupUITests.TestingEnvironmentVariables.${pair%%=*}" -string "${pair#*=}" "$testrun"
+    done
+    ditto -c -k --keepParent "$out/Products" "$out/products.zip"
+    scp "${ssh_options[@]}" -q "$out/products.zip" "$user@$host:$remote/"
+    rm -rf "$out/Products" "$out/products.zip"
+    vm "rm -rf $remote/Products $remote/result.xcresult && ditto -x -k $remote/products.zip $remote"
+    serve
+    case "$with_token" in *" $number "*)
+        token | desktop pbcopy
+        [ "$(desktop pbpaste | wc -c | tr -d ' ')" -gt 0 ] || { echo "the token did not reach the test Mac's pasteboard" >&2; exit 1; } ;;
+    esac
+    say "step $number: $name"
+    set +e
+    desktop "xcodebuild test-without-building -xctestrun $remote/Products/$(basename "$testrun") -destination platform=macOS \
+        -resultBundlePath $remote/result.xcresult -only-testing:PBSMackupUITests/RestoreUpdateTests/$name" > "$out/xcodebuild.log" 2>&1
+    status=$?
+    set -e
+    desktop "pbcopy < /dev/null" 2>/dev/null || true
+    grep -E "^Test Case .* (passed|failed|skipped)|error: -\[" "$out/xcodebuild.log" | cut -c1-600 | sed 's/^/   /' || true
+    vm "cd $remote && tar -cf - result.xcresult" 2>/dev/null | tar -xf - -C "$out" 2>/dev/null &&
+        xcrun xcresulttool export attachments --path "$out/result.xcresult" --output-path "$out/screenshots" > /dev/null 2>&1 || true
+    vm "cat $remote/server.log" > "$out/server.log" 2>/dev/null || true
+    echo "   feed requests so far: $(grep -c 'GET /appcast.xml' "$out/server.log" || true)   results: $out"
+    return "$status"
+}
+
+# The restored home folder waits in a folder only root opens. Its saved settings are those of
+# the backup, minutes old here; after a real loss they are days old and a check is due at the
+# first login. Made so: the last check a day before.
+age() {
+    load
+    vm 'set -e
+        plist="$(sudo -n find /Users/.pbs-mackup-restore-'"$user"' -maxdepth 6 -path "*/Library/Preferences/'"$bundle_id"'.plist" 2>/dev/null | head -1)"
+        [ -n "$plist" ] || { echo "no restored settings of the app under /Users/.pbs-mackup-restore-'"$user"'" >&2; exit 1; }
+        owner="$(sudo -n stat -f %u:%g "$plist")"; mode="$(sudo -n stat -f %Lp "$plist")"
+        sudo -n plutil -replace SULastCheckTime -date "$(date -u -v-1d +%Y-%m-%dT%H:%M:%SZ)" "$plist"
+        sudo -n chown "$owner" "$plist"; sudo -n chmod "$mode" "$plist"
+        echo "$plist:"; sudo -n plutil -p "$plist" | grep -E "SU[A-Za-z]+"'
+}
+
+end() {
+    server
+    load
+    say "collect the evidence"
+    ./Scripts/ui-test/collect "$user@$host" "$uid" "$bundle_id" "$results" || echo "collecting the evidence failed" >&2
+    vm "cat $remote/server.log" > "$results/server.log" 2>/dev/null || true
+    vm "defaults read $bundle_id" > "$results/preferences.txt" 2>/dev/null || true
+    vm "/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/PBSMackup.app/Contents/Info.plist" > "$results/installed-version.txt" 2>/dev/null || true
+    say "what the app asked the feed's server for"
+    sed -n 's/.*"\(GET [^"]*\)".*/\1/p' "$results/server.log" | sort | uniq -c | sed 's/^/   /'
+    say "search the evidence for the token"
+    ./Scripts/ui-test/search-token "$results" --token-from "$token_from" || echo "THE EVIDENCE HOLDS THE TOKEN" >&2
+    "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
+    "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+    rm -f "$state"
+    say "left on the server: the backup group host/$backup_name in $namespace, unless the token may delete it  ($results)"
+}
+
+case "${1:-}" in
+    start) start ;;
+    step) [ $# -eq 2 ] && { [ "$2" = tree ] || [ "$2" -ge 0 ]; } 2>/dev/null && { [ "$2" = tree ] || [ "$2" -lt "${#steps[@]}" ]; } || { echo "step takes a number from 0 to $((${#steps[@]} - 1))" >&2; exit 2; }; step "$2" ;;
+    age) age ;;
+    vm) load; shift; vm "$@" ;;
+    end) end ;;
+    *) sed -n '2,44s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

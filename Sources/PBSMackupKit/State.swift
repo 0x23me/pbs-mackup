@@ -109,12 +109,23 @@ public struct Running: Codable, Equatable {
     /// True if `pid` runs `program` and started no later than `date`; a later start means the
     /// pid was reused.
     static func isProcess(_ pid: Int32, program: String, startedBy date: Date) -> Bool {
-        var buffer = [CChar](repeating: 0, count: 4096)   // PROC_PIDPATHINFO_MAXSIZE
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0,
-              String(cString: buffer).hasSuffix("/" + program) else { return false }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return false }
+        var buffer = [CChar](repeating: 0, count: 4096)   // PROC_PIDPATHINFO_MAXSIZE
+        if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
+            guard String(cString: buffer).hasSuffix("/" + program) else { return false }
+        } else {
+            // No path: the program's file was deleted while it runs, as when an update replaced
+            // the app under a run. The kernel still has the name it was started under (cut to
+            // the length of its field).
+            func text<Field>(_ field: Field) -> String {
+                withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            }
+            let name = text(info.pbi_name), short = text(info.pbi_comm)
+            // pbi_comm holds 16 bytes (MAXCOMLEN), so a longer name arrives cut off.
+            guard name == program || name.isEmpty && program.hasPrefix(short) && (short == program || short.utf8.count == 16) else { return false }
+        }
         // Whole seconds, matching the precision of `start` in the state file.
         return Double(info.pbi_start_tvsec) <= date.timeIntervalSince1970
     }
