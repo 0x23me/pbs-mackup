@@ -11,6 +11,10 @@ for updates automatically, with a box for downloading and installing them too. B
 be changed in Settings under **Updates**, which also shows when the app last checked, why that
 failed if it did, and has **Check Now**.
 
+Which version is installed is in Settings under **About**, together with the version of the
+Proxmox Backup client inside the app and the commit of
+[0x23me/proxmox-backup-macos](https://github.com/0x23me/proxmox-backup-macos) it was built from.
+
 When a check finds a new version and installing by itself is off, the menu gets a row,
 **Update available**. It opens a window with the release notes and three choices: Install
 Update, Remind Me Later, Skip This Version. A skipped version isn't offered again by the checks

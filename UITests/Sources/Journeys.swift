@@ -67,6 +67,13 @@ final class JourneyTests: UITestCase {
             wait("the recovery copy to count as saved", timeout: 30) { stored.isEnabled }
             click(stored)
         }
+        step("About names the app's version and the client's") {
+            showSettingsTab("About")
+            let version = text("settings.about.version"), client = text("settings.about.client")
+            XCTAssertNotNil(version.range(of: #"^\d+\.\d+"#, options: .regularExpression), "About shows no version of the app: “\(version)”")
+            XCTAssertNotNil(client.range(of: #"^\d+\.\d+\.\d+ \([0-9a-f]{7}"#, options: .regularExpression),
+                            "About shows no version of the client and no commit: “\(client)”")
+        }
         step("Finish with Done") {
             press("settings.done", timeout: 30)
             wait("the Settings window to close", timeout: 15) { !self.element("settings", .window).exists }

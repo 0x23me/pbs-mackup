@@ -177,7 +177,8 @@ class UITestCase: XCTestCase {
     /// tab, so it is tried again.
     func showSettingsTab(_ title: String, file: StaticString = #filePath, line: UInt = #line) {
         let shows = ["What to Back Up": ["settings.addFolder"], "Server": ["settings.repository"],
-                     "Encryption Key": ["settings.createKey", "settings.saveRecoveryFile"]][title] ?? []
+                     "Encryption Key": ["settings.createKey", "settings.saveRecoveryFile"],
+                     "About": ["settings.about.version"]][title] ?? []
         let window = find("settings", .window, file: file, line: line)
         let tab = window.descendants(matching: .any).matching(NSPredicate(format: "label == %@ OR title == %@", title, title)).firstMatch
         XCTAssertTrue(tab.waitForExistence(timeout: 10), "Settings has no tab \(title)", file: file, line: line)

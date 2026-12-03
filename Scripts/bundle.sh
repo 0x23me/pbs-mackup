@@ -34,9 +34,16 @@ profile="${PBS_MACKUP_RUN_TOOL_PROFILE:-}"
 [ -z "$profile" ] || [ -f "$profile" ] || { echo "no provisioning profile at $profile" >&2; exit 1; }
 client="${PBS_MACKUP_CLIENT:-../proxmox-backup-macos/native-target/release/proxmox-backup-client}"
 [ -x "$client" ] || { echo "no client at $client" >&2; exit 1; }
+# What the client says of itself: {"client":{"release":"15","repoid":"<commit>","version":"4.2"}}.
+# The About tab shows it, from the Info.plist below; what a client does not say is left out.
+client_says="$(env -u PBS_REPOSITORY "$client" version --output-format json || true)"
+built="$(sed -n 's/.*"repoid":"\([^"]*\)".*/\1/p' <<<"$client_says")"
+client_version="$(sed -n 's/.*"version":"\([0-9.]*\)".*/\1/p' <<<"$client_says").$(sed -n 's/.*"release":"\([0-9]*\)".*/\1/p' <<<"$client_says")"
+about=""
+[[ ! "$client_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || about="<key>PBSMackupClientVersion</key><string>${client_version}</string>"
+[[ ! "$built" =~ ^[0-9a-f]{40}(-dirty)?$ ]] || about="$about<key>PBSMackupClientCommit</key><string>${built}</string>"
 if [ -z "${PBS_MACKUP_CLIENT:-}" ]; then
     pinned="$(tr -d '[:space:]' < client.commit)"
-    built="$(env -u PBS_REPOSITORY "$client" version --output-format json | sed -n 's/.*"repoid":"\([^"]*\)".*/\1/p')"
     [ "$built" = "$pinned" ] || {
         echo "the client is built from ${built:-an unknown commit}, the app is pinned to $pinned" >&2
         echo "check out that commit in ../proxmox-backup-macos and run 'just build' there, or update client.commit" >&2
@@ -139,6 +146,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>${version}</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
+  ${about}
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>NSHumanReadableCopyright</key><string>BSD-3-Clause. The client inside is AGPL-3.0, from Proxmox Backup. Not a Proxmox product.</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
