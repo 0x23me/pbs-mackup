@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Tests an update from one published release to the next, with nothing made for the test: the
+# app as it was released, its feed on GitHub, on a fresh copy of the UI test's base VM
+# (Scripts/ui-test/README.md). In three parts, because the newer release is published in
+# between:
+#
+#   released start <version>   clones and starts the VM and installs that release from GitHub
+#   released before            sets the app up, makes a backup and agrees to update checks;
+#                              the check that follows must find nothing
+#   released after <version>   once that version is published: a check that is due offers it in
+#                              the menu, it installs, and the new version backs up
+#   released vm <command>      runs a command on the test Mac
+#   released end               collects the evidence, then stops and deletes the VM
+#
+#   PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE, PBS_MACKUP_UITEST_TOKEN_FROM
+#                                the server to test against (required, see
+#                                Scripts/ui-test/README.md, "The server")
+#   PBS_MACKUP_REPOSITORY        the GitHub repository with the releases (default 0x23me/pbs-mackup)
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here/../.."
+base="${PBS_MACKUP_UITEST_BASE:-mackup-uitest-base}"
+repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_NAMESPACE:-}"
+token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
+releases="${PBS_MACKUP_REPOSITORY:-0x23me/pbs-mackup}"
+user="${PBS_MACKUP_UITEST_USER:-test}"
+utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+remote="/tmp/pbs-mackup-update"
+bundle_id="me.0x23.pbs-mackup"
+work="$PWD/.build/update-vm/released"
+state="$work/state"
+
+say() { printf '\n== %s\n' "$*"; }
+ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
+desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
+token() { bash -c "$token_from"; }
+server() {
+    [ -n "$repository" ] && [ -n "$namespace" ] && [ -n "$token_from" ] || {
+        echo "name the server to test against: PBS_MACKUP_UITEST_REPOSITORY, PBS_MACKUP_UITEST_NAMESPACE and PBS_MACKUP_UITEST_TOKEN_FROM (see Scripts/ui-test/README.md, \"The server\")" >&2; exit 2; }
+}
+load() {
+    [ -f "$state" ] || { echo "no run in progress: begin with $0 start <version>" >&2; exit 2; }
+    # shellcheck disable=SC1090
+    . "$state"
+}
+installed() { vm "/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/PBSMackup.app/Contents/Info.plist"; }
+
+start() {
+    server
+    version="$1"
+    [ ! -f "$state" ] || { echo "a run is in progress ($state): end it with $0 end" >&2; exit 2; }
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    results="$work/$stamp"
+    mkdir -p "$results/download"
+
+    say "download release $version of $releases"
+    gh release download "v$version" --repo "$releases" --dir "$results/download" \
+        --pattern "PBSMackup-$version.zip" --pattern "PBSMackup-$version.zip.sha256"
+    (cd "$results/download" && shasum -a 256 -c "PBSMackup-$version.zip.sha256")
+
+    say "clone and start the VM"
+    "$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+    # Not a name the UI test's own runs use: those delete what they find under theirs.
+    clone="mackup-released-test-$stamp"
+    "$utmctl" clone "$base" --name "$clone"
+    "$utmctl" start "$clone"
+    host=""
+    for _ in $(seq 60); do
+        host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+        [ -z "$host" ] || break
+        sleep 5
+    done
+    [ -n "$host" ] || { echo "the clone got no address within 5 minutes" >&2; exit 1; }
+    uid=""
+    for _ in $(seq 60); do
+        uid="$(vm 'test "$(stat -f %Su /dev/console)" = "$(id -un)" && pgrep -xq Dock && id -u' 2>/dev/null || true)"
+        [ -z "$uid" ] || break
+        sleep 5
+    done
+    [ -n "$uid" ] || { echo "no desktop session of $user on $host within 5 minutes" >&2; exit 1; }
+    printf 'stamp=%q\nresults=%q\nclone=%q\nhost=%q\nuid=%q\nbackup_name=%q\nfirst=%q\n' \
+        "$stamp" "$results" "$clone" "$host" "$uid" "uitest-$stamp" "$version" > "$state"
+
+    say "install $version as it was downloaded"
+    vm "rm -rf $remote && mkdir -p $remote"
+    scp "${ssh_options[@]}" -q "$results/download/PBSMackup-$version.zip" "$user@$host:$remote/app.zip"
+    vm "sudo -n rm -rf /Applications/PBSMackup.app && sudo -n ditto -x -k $remote/app.zip /Applications && sudo -n chown -R $user /Applications/PBSMackup.app"
+    # As Gatekeeper sees a download: signed by the project and notarized.
+    vm "codesign --verify --deep --strict /Applications/PBSMackup.app && spctl --assess --type execute -v /Applications/PBSMackup.app" 2>&1 | sed 's/^/   /'
+    [ "$(installed)" = "$version" ] || { echo "the zip holds version $(installed), not $version" >&2; exit 1; }
+    vm "caffeinate -u -t 5" || true
+    desktop "open /Applications/PBSMackup.app"
+    say "the VM \"$clone\" is up at $host with $version; go on with: $0 before"
+}
+
+# Runs tests of the UI test project on the VM: run_tests <label> <versions> <test>...
+run_tests() {
+    label="$1"; versions="$2"; shift 2
+    out="$results/$label-$(date +%H%M%S)"; mkdir -p "$out"
+    caffeinate -dimsu -w $$ &
+    derived="$PWD/.build/update-vm/derived"
+    (cd UITests && xcodegen generate --quiet &&
+        xcodebuild build-for-testing -project PBSMackupUITests.xcodeproj -scheme PBSMackupUITests \
+            -destination "platform=macOS" -derivedDataPath "$derived") > "$out/build-tests.log" 2>&1 ||
+        { grep -E "error" "$out/build-tests.log" | head -20 >&2; exit 1; }
+    ditto "$derived/Build/Products" "$out/Products"
+    testrun="$(ls "$out/Products"/*.xctestrun | head -1)"
+    for pair in "UITEST_REPOSITORY=$repository" "UITEST_NAMESPACE=$namespace" "UITEST_BACKUP_NAME=$backup_name" "UITEST_BUNDLE_ID=$bundle_id" \
+        "UITEST_BREAK=" "UITEST_UPDATE_VERSIONS=$versions"; do
+        plutil -replace "PBSMackupUITests.TestingEnvironmentVariables.${pair%%=*}" -string "${pair#*=}" "$testrun"
+    done
+    ditto -c -k --keepParent "$out/Products" "$out/products.zip"
+    scp "${ssh_options[@]}" -q "$out/products.zip" "$user@$host:$remote/"
+    rm -rf "$out/Products" "$out/products.zip"
+    vm "rm -rf $remote/Products $remote/result.xcresult && ditto -x -k $remote/products.zip $remote"
+    only=""
+    for test in "$@"; do only="$only -only-testing:PBSMackupUITests/$test"; done
+    set +e
+    desktop "xcodebuild test-without-building -xctestrun $remote/Products/$(basename "$testrun") -destination platform=macOS \
+        -resultBundlePath $remote/result.xcresult $only" > "$out/xcodebuild.log" 2>&1
+    status=$?
+    set -e
+    desktop "pbcopy < /dev/null" 2>/dev/null || true
+    grep -E "^Test Case .* (passed|failed|skipped)|error: -\[" "$out/xcodebuild.log" | cut -c1-600 | sed 's/^/   /' || true
+    vm "cd $remote && tar -cf - result.xcresult" 2>/dev/null | tar -xf - -C "$out" 2>/dev/null &&
+        xcrun xcresulttool export attachments --path "$out/result.xcresult" --output-path "$out/screenshots" > /dev/null 2>&1 || true
+    echo "   installed: $(installed)   results: $out"
+    return "$status"
+}
+
+before() {
+    server
+    load
+    say "set up, back up, agree to update checks"
+    token | desktop pbcopy
+    [ "$(desktop pbpaste | wc -c | tr -d ' ')" -gt 0 ] || { echo "the token did not reach the test Mac's pasteboard" >&2; exit 1; }
+    run_tests before "$first" JourneyTests/test1SetUp JourneyTests/test2BackUpAndCheck ReleasedUpdateTests/test1AgreesAndFindsNothingNewer
+}
+
+after() {
+    server
+    load
+    say "from $first to $1"
+    run_tests after "$first $1" ReleasedUpdateTests/test2ADueCheckOffersTheNewRelease ReleasedUpdateTests/test3ItInstallsAndBacksUp
+}
+
+end() {
+    server
+    load
+    say "collect the evidence"
+    ./Scripts/ui-test/collect "$user@$host" "$uid" "$bundle_id" "$results" || echo "collecting the evidence failed" >&2
+    vm "defaults read $bundle_id" > "$results/preferences.txt" 2>/dev/null || true
+    installed > "$results/installed-version.txt" 2>/dev/null || true
+    say "search the evidence for the token"
+    ./Scripts/ui-test/search-token "$results" --token-from "$token_from" || echo "THE EVIDENCE HOLDS THE TOKEN" >&2
+    "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
+    "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+    rm -f "$state"
+    say "left on the server: the backup group host/$backup_name in $namespace, unless the token may delete it  ($results)"
+}
+
+case "${1:-}" in
+    start) [ $# -eq 2 ] || { echo "start takes the version to install" >&2; exit 2; }; start "$2" ;;
+    before) before ;;
+    after) [ $# -eq 2 ] || { echo "after takes the version that was published since" >&2; exit 2; }; after "$2" ;;
+    vm) load; shift; vm "$@" ;;
+    end) end ;;
+    *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

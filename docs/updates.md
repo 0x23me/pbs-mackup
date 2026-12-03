@@ -178,3 +178,8 @@ one step at a time: an update that waits holds the restore back, no check runs f
 restore's start to Finish although one is due, the restore window comes back after the login
 with the token and key stored again, and after Finish the update installs. It needs a person
 once, to log in again after the restore's logout; its head says what else to expect.
+
+`Scripts/update-test/released` tests what nothing above can: an update from one published
+release to the next, through the feed on GitHub. It installs a release from GitHub on such a
+copy, and once the next one is published, a check that is due offers it in the menu, it
+installs, and the new version backs up.
