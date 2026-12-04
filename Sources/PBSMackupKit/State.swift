@@ -37,6 +37,8 @@ public struct RunRecord: Codable, Equatable {
     /// Whether the change log was used, or why everything was read.
     public var changes: String?
     public var log: String?
+    /// macOS removed the local snapshot the run was reading from (`LocalSnapshot.wasRemoved`).
+    public var snapshotRemoved: Bool?
 
     public var duration: TimeInterval { end.timeIntervalSince(start) }
 }

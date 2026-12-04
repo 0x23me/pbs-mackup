@@ -330,6 +330,23 @@ needs it and unregisters at Finish; macOS asks the owner to allow it under Login
   database, whatever rule it has by then. `brew uninstall --zap` removes all of these for an
   app that goes in the middle of a restore.
 
+## When the disk is nearly full
+
+A run reads from a local snapshot of the disk (`tmutil localsnapshot`), and macOS counts such a
+snapshot as space it may take back. When the disk is nearly full, with about 10 GB left on the
+Mac this was seen on, macOS deletes every local snapshot, also one that is mounted and being
+read. The client then fails at whatever file it was at, with an error that says nothing of
+the cause ("EPERM", "EBADF: Bad file number").
+
+So when the client fails, and when the check after a backup finds files that differ or none
+to check, the run looks whether its snapshot is still there (`LocalSnapshot.wasRemoved`). If
+macOS removed it, the run fails with that as its reason, which the menu shows together with
+how much room was free at the start, and the app sends a notification at once, since only you
+can make room. That notification comes once until a backup succeeds again. The client's own
+error stays in the log. A backup that was through by then is on the server, but counts as
+unchecked: the run failed, and the next one reads everything. The next run comes a quarter of
+an hour later, as after any failure.
+
 ## When a run reads everything
 
 A run notes where the macOS change log (FSEvents) stands before it takes its snapshot. The
@@ -411,6 +428,7 @@ A run record (`last`, `lastSuccess`, `history`):
 | `mismatches` | the ones that differed, each with what differed; the run is then `failed` at step `verify` |
 | `changes` | how the run found what to read: how many changed folders it read, or why it read everything |
 | `log` | path of the run's log |
+| `snapshotRemoved` | `true` when macOS removed the local snapshot the run was reading from (see "When the disk is nearly full") |
 | `result.entries`, `bytesProcessed`, `bytesReused`, `bytesUploaded` | totals from the client |
 | `result.totalFiles`, `unchangedFiles`, `changedFiles` | from the client's change detection |
 | `result.archives` | per archive: `name`, `total`, `uploaded`, `reused`, as the client prints them |

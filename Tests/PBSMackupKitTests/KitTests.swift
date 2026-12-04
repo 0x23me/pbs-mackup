@@ -204,6 +204,56 @@ private func record(_ outcome: Outcome, at start: Date, reason: String? = nil) -
     #expect(notices.check(state, now: start.addingTimeInterval(8 * 3600))?.title == "Backups are failing")   // re-armed by a success
 }
 
+@Test func aSnapshotMacOSRemovedIsNoticedAtOnceAndOnceUntilABackupSucceeds() {
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let reason = LocalSnapshot.removedReason(during: .backup, freeAtStart: 11_805_528_064)
+    #expect(reason == "macOS removed the snapshot of the disk this backup was reading from, which it does when the disk is nearly full "
+        + "(11.8 GB were free at the start). Make room on this Mac; the next backup tries again.")
+    #expect(LocalSnapshot.removedReason(during: .backup, freeAtStart: nil)
+        == "macOS removed the snapshot of the disk this backup was reading from, which it does when the disk is nearly full. "
+        + "Make room on this Mac; the next backup tries again.")
+    #expect(LocalSnapshot.removedReason(during: .check, freeAtStart: 9_000_000_000)
+        == "macOS removed the snapshot of the disk before the backup could be checked against it, which it does when the disk is nearly full "
+        + "(9.0 GB were free at the start). The backup is on the server, unchecked. Make room on this Mac; the next backup tries again.")
+
+    func removed(at hour: Double) -> RunRecord {
+        var run = record(.failed, at: start.addingTimeInterval(hour * 3600), reason: reason)
+        run.snapshotRemoved = true
+        return run
+    }
+    var state = State(), notices = Notices()
+    state.finish(record(.success, at: start))
+    // Any other failure stays quiet until the third.
+    state.finish(record(.failed, at: start.addingTimeInterval(1800), reason: "The datastore is full."))
+    #expect(notices.check(state) == nil)
+    state.finish(record(.success, at: start.addingTimeInterval(2700)))
+
+    state.finish(removed(at: 1))
+    #expect(notices.check(state) == Notices.Notice(title: "The backup was interrupted", body: reason))
+    #expect(notices.check(state) == nil)                                    // only once
+    state.finish(removed(at: 2))
+    #expect(notices.check(state) == nil)                                    // also for the retry
+    state.finish(removed(at: 3))
+    #expect(notices.check(state)?.title == "Backups are failing")           // the third in a row
+    state.finish(record(.success, at: start.addingTimeInterval(4 * 3600)))
+    #expect(notices.check(state) == nil)
+    state.finish(removed(at: 5))
+    #expect(notices.check(state)?.title == "The backup was interrupted")    // re-armed by a success
+    // A later run that failed for another reason isn't reported as this.
+    state.finish(record(.success, at: start.addingTimeInterval(6 * 3600)))
+    state.finish(record(.failed, at: start.addingTimeInterval(7 * 3600), reason: "The datastore is full."))
+    #expect(notices.check(state) == nil)
+}
+
+@Test func theSnapshotsThereAreAreReadFromWhatTmutilPrints() throws {
+    #expect(LocalSnapshot.dates(in: "Snapshot dates for disk /:\n2026-12-03-221814\n2026-12-03-230001\n") == ["2026-12-03-221814", "2026-12-03-230001"])
+    #expect(LocalSnapshot.dates(in: "Snapshot dates for disk /:\n") == [])
+    #expect(LocalSnapshot.dates(in: "") == [])
+    // A state file written before runs recorded this still loads.
+    let old = #"{"start":0,"end":60,"trigger":"scheduled","outcome":"failed","frozen":true,"result":{"archives":[]}}"#
+    #expect(try JSONDecoder().decode(RunRecord.self, from: Data(old.utf8)).snapshotRemoved == nil)
+}
+
 @Test func skippedRunsAreQuietUntilThreeDaysWithoutABackup() {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     var state = State(), notices = Notices()

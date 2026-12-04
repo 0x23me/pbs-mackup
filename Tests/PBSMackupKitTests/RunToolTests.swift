@@ -18,9 +18,22 @@ private let stub = #"""
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
+    #include <sys/mount.h>
     #include <sys/stat.h>
     #include <sys/time.h>
     #include <unistd.h>
+
+    /* Deletes the local snapshot mounted where `path` is, as macOS does when the disk is nearly
+       full: the mount goes with it. Only a snapshot whose date is found in the mount's name. */
+    static void remove_snapshot(const char *path) {
+        struct statfs info;
+        char date[32] = "", command[256];
+        if (statfs(path, &info) != 0) return;
+        const char *start = strstr(info.f_mntfromname, "com.apple.TimeMachine.");
+        if (!start || sscanf(start, "com.apple.TimeMachine.%17[0-9-].local", date) != 1 || strlen(date) != 17) return;
+        snprintf(command, sizeof command, "/usr/bin/tmutil deletelocalsnapshots %s >/dev/null 2>&1", date);
+        system(command);
+    }
 
     static void touch(const char *home, const char *name) {
         char path[4096];
@@ -57,7 +70,7 @@ private let stub = #"""
 
     int main(int argc, char **argv) {
         const char *home = getenv("PBS_MACKUP_HOME"), *mode = getenv("PBS_MACKUP_STUB");
-        char path[4096], buffer[4096];
+        char path[4096], buffer[4096], mounted[4096] = "";
         ssize_t count;
         while (read(0, buffer, sizeof buffer) > 0) {}        /* the key, on standard input */
         /* The token, on descriptor 3; kept to look at. */
@@ -122,7 +135,10 @@ private let stub = #"""
             fprintf(arguments, "%s\n", argv[i]);
             char *source = strstr(argv[i], ".pxar:");
             struct stat info;
-            if (source && stat(source + 6, &info) == 0 && S_ISDIR(info.st_mode)) touch(home, "source-visible");
+            if (source && stat(source + 6, &info) == 0 && S_ISDIR(info.st_mode)) {
+                touch(home, "source-visible");
+                snprintf(mounted, sizeof mounted, "%s", source + 6);
+            }
             /* The list of changed folders is gone after the run; keep a copy to look at. */
             if (!strcmp(argv[i], "--changed-dirs") && i + 1 < argc) {
                 snprintf(path, sizeof path, "%s/changed-list", home);
@@ -133,6 +149,14 @@ private let stub = #"""
         if (mode && !strcmp(mode, "hang")) { touch(home, "client-started"); sleep(300); return 0; }
         /* The last line the client writes, without a newline at its end. */
         if (mode && !strcmp(mode, "fail")) { fprintf(stderr, "Error: the datastore is full"); return 255; }
+        /* macOS takes the snapshot away mid-backup; the client fails at the file it was at. */
+        if (mode && !strcmp(mode, "snapshot-gone")) {
+            remove_snapshot(mounted);
+            fprintf(stderr, "Error: upload failed: error at \"a.txt\": EBADF: Bad file number");
+            return 255;
+        }
+        /* The same once the backup is through, before the run checks it. */
+        if (mode && !strcmp(mode, "snapshot-gone-late")) remove_snapshot(mounted);
         /* A backup that lacks a.txt: the snapshot the run reads from still has it, a restore finds nothing. */
         if (mode && !strcmp(mode, "lose")) { snprintf(path, sizeof path, "%s/Source/a.txt", home); unlink(path); }
         fprintf(stderr, "Starting backup: [test]:host/test-mac/2026-01-02T03:04:05Z\n");
@@ -632,6 +656,46 @@ struct RunToolTests {
         #expect(record.mismatches == nil)
     }
 
+    @Test func aSnapshotMacOSRemovesMidBackupIsTheReasonGiven() throws {
+        let before = localSnapshots()
+        let fixture = try Fixture()
+        let result = try fixture.run("snapshot-gone")
+        #expect(result.status == Runner.Exit.failed.rawValue)
+        let record = try #require(fixture.state.last)
+        #expect(record.outcome == .failed)
+        #expect(record.step == .backup)
+        #expect(record.snapshotRemoved == true)
+        // Not the client's error, which names only the file it was at.
+        let reason = try #require(record.reason)
+        #expect(reason.hasPrefix("macOS removed the snapshot of the disk this backup was reading from, which it does when the disk is nearly full"))
+        #expect(reason.hasSuffix("Make room on this Mac; the next backup tries again."))
+        let log = try String(contentsOfFile: try #require(record.log), encoding: .utf8)
+        #expect(log.contains("Error: upload failed: error at \"a.txt\": EBADF"))      // still in the log
+        #expect(log.contains("is gone: macOS removed it"))
+        var notices = Notices()
+        #expect(notices.check(fixture.state) == Notices.Notice(title: "The backup was interrupted", body: reason))
+        #expect(!fixture.mounted)
+        #expect(localSnapshots() == before)
+    }
+
+    @Test func aSnapshotMacOSRemovesBeforeTheCheckLeavesTheBackupUnchecked() throws {
+        let before = localSnapshots()
+        let fixture = try Fixture()
+        let result = try fixture.run("snapshot-gone-late")
+        #expect(result.status == Runner.Exit.failed.rawValue)
+        let record = try #require(fixture.state.last)
+        #expect(record.outcome == .failed)
+        #expect(record.step == .verify)
+        #expect(record.snapshotRemoved == true)
+        #expect(record.snapshot == "host/test-mac/2026-01-02T03:04:05Z")      // the backup is there
+        #expect(record.mismatches == nil)                                       // and nothing is said to differ
+        #expect(record.reason?.hasPrefix("macOS removed the snapshot of the disk before the backup could be checked against it") == true)
+        #expect(record.reason?.contains("The backup is on the server, unchecked.") == true)
+        #expect(fixture.state.changeBase == nil)
+        #expect(!fixture.mounted)
+        #expect(localSnapshots() == before)
+    }
+
     @Test func aFailingClientIsRecordedWithItsError() throws {
         let before = localSnapshots()
         let fixture = try Fixture()
@@ -641,6 +705,7 @@ struct RunToolTests {
         #expect(record.outcome == .failed)
         #expect(record.step == .backup)
         #expect(record.reason == "the datastore is full")
+        #expect(record.snapshotRemoved == nil)
         #expect(fixture.state.consecutiveFailures == 1)
         #expect(fixture.state.lastSuccess == nil)
         let log = try String(contentsOfFile: try #require(record.log), encoding: .utf8)

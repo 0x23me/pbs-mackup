@@ -100,13 +100,14 @@ public final class Runner {
         let position = config.sources.first.flatMap { ChangeLog.position(of: realPath($0)) }
 
         // Snapshot, record its date (for cleanup), then mount.
+        freeAtStart = LocalSnapshot.freeSpace()
         var root = ""
         var frozen = false
         do {
             let date = try LocalSnapshot.create()
             state.localSnapshot = date
             save()
-            log("local snapshot \(date)")
+            log("local snapshot \(date)" + (freeAtStart.map { "; \(LocalSnapshot.gigabytes($0)) free on the disk" } ?? ""))
             do {
                 try LocalSnapshot.mount(date, at: Paths.mount)
                 root = Paths.mount.path
@@ -139,6 +140,10 @@ public final class Runner {
         }
         // On failure keep the previous change base; the client verifies it builds on that backup.
         guard status == 0 else {
+            // The client's own error names only the file it happened to be at.
+            if frozen, let removed = removedSnapshot(during: .backup) {
+                return finish(.failed, reason: removed, step: .backup, frozen: frozen, output: output, snapshotRemoved: true)
+            }
             var reason = output.result.error ?? "The client exited with status \(status)."
             // The client aborts on a file that changes mid-read, which only happens without a
             // frozen snapshot.
@@ -154,6 +159,13 @@ public final class Runner {
         let check = checkSample(client: client, snapshot: output.snapshot, root: root)
         state.running?.progress = Progress(step: .cleaningUp, updated: Date())
         save()
+        // Without the snapshot there is nothing to compare with: files then "differ" or none is
+        // found to check, and neither says anything about the backup.
+        if frozen, !check.mismatches.isEmpty || (check.checked == 0 && (config.sampleFiles ?? 20) > 0),
+           let removed = removedSnapshot(during: .check) {
+            state.changeBase = nil
+            return finish(.failed, reason: removed, step: .verify, frozen: frozen, output: output, snapshotRemoved: true)
+        }
         guard check.mismatches.isEmpty else {
             // Don't build on a backup that failed verification: next run reads everything.
             state.changeBase = nil
@@ -393,6 +405,17 @@ public final class Runner {
         save()
     }
 
+    /// Free space when the run began, for the reason given when macOS removes the snapshot.
+    private var freeAtStart: Int64?
+
+    /// The reason to give if macOS removed this run's snapshot; nil while it is still there.
+    private func removedSnapshot(during use: LocalSnapshot.Use) -> String? {
+        guard let date = state.localSnapshot, LocalSnapshot.wasRemoved(date, mountedAt: Paths.mount) else { return nil }
+        log("the local snapshot \(date) is gone: macOS removed it"
+            + (LocalSnapshot.freeSpace().map { "; \(LocalSnapshot.gigabytes($0)) free on the disk now" } ?? ""))
+        return LocalSnapshot.removedReason(during: use, freeAtStart: freeAtStart)
+    }
+
     /// Unmounts and deletes our snapshot (this run's or an interrupted one's) and removes
     /// scratch folders left by commands that were killed.
     private func removeLeftovers() {
@@ -407,13 +430,13 @@ public final class Runner {
     }
 
     private func finish(_ outcome: Outcome, reason: String?, step: Step?, frozen: Bool, output: ClientOutput,
-                        check: (checked: Int, mismatches: [String])? = nil) -> Exit {
+                        check: (checked: Int, mismatches: [String])? = nil, snapshotRemoved: Bool = false) -> Exit {
         // A run that fails verification still created a snapshot; record it.
         let record = RunRecord(start: start, end: Date(), trigger: trigger, outcome: outcome, reason: reason, step: step,
                                snapshot: outcome == .success || step == .verify ? output.snapshot : nil, frozen: frozen,
                                result: output.result, checkedFiles: check?.checked,
                                mismatches: check.flatMap { $0.mismatches.isEmpty ? nil : $0.mismatches },
-                               changes: changes, log: logURL?.path)
+                               changes: changes, log: logURL?.path, snapshotRemoved: snapshotRemoved ? true : nil)
         log("run \(outcome.rawValue)\(reason.map { ": " + $0 } ?? "")")
         state.finish(record)
         save()

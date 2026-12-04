@@ -53,6 +53,51 @@ public enum LocalSnapshot {
         }
     }
 
+    // MARK: - A snapshot macOS took away
+
+    /// The dates of the local snapshots in what `tmutil listlocalsnapshotdates` printed.
+    static func dates(in output: String) -> [String] {
+        output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter(isDate)
+    }
+
+    /// Whether the snapshot a run reads from is gone. Local snapshots are purgeable: when the
+    /// disk is nearly full macOS deletes them (`deleted`, through Time Machine), a mounted one
+    /// too, which it unmounts first. What reads from it then fails on whatever file comes next,
+    /// with an error that says nothing of this (EPERM, EBADF, ENOENT). If `tmutil` cannot say
+    /// which snapshots there are, a mount that is gone counts.
+    public static func wasRemoved(_ date: String, mountedAt mountPoint: URL) -> Bool {
+        let listed = tool("/usr/bin/tmutil", ["listlocalsnapshotdates", "/"])
+        guard listed.status == 0 else { return !isMounted(mountPoint) }
+        return !dates(in: listed.output).contains(date)
+    }
+
+    /// Bytes free on the Data volume, not counting what macOS could purge.
+    public static func freeSpace() -> Int64? {
+        let values = try? URL(fileURLWithPath: "/System/Volumes/Data").resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return values?.volumeAvailableCapacity.map(Int64.init)
+    }
+
+    static func gigabytes(_ bytes: Int64) -> String {
+        String(format: "%.1f GB", locale: Locale(identifier: "en_US_POSIX"), Double(bytes) / 1_000_000_000)
+    }
+
+    /// What a run was doing with the snapshot when macOS removed it.
+    public enum Use { case backup, check }
+
+    /// The reason a run gives when macOS removed its snapshot, for the menu and the notice.
+    public static func removedReason(during use: Use, freeAtStart: Int64?) -> String {
+        let free = freeAtStart.map { " (\(gigabytes($0)) were free at the start)" } ?? ""
+        let why = "which it does when the disk is nearly full\(free)."
+        let advice = "Make room on this Mac; the next backup tries again."
+        switch use {
+        case .backup:
+            return "macOS removed the snapshot of the disk this backup was reading from, \(why) \(advice)"
+        case .check:
+            return "macOS removed the snapshot of the disk before the backup could be checked against it, \(why) "
+                + "The backup is on the server, unchecked. \(advice)"
+        }
+    }
+
     /// No-op unless `date` passes `isDate`.
     public static func delete(_ date: String) {
         guard isDate(date) else { return }
