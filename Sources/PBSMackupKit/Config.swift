@@ -1,8 +1,8 @@
 import Foundation
 
-public struct Config: Codable, Equatable {
+public struct Config: Codable, Equatable, Sendable {
     /// What to do if the APFS snapshot can't be mounted (e.g. no Full Disk Access).
-    public enum FrozenSnapshot: String, Codable {
+    public enum FrozenSnapshot: String, Codable, Sendable {
         /// Fail the run, so everything backed up comes from a snapshot.
         case required
         /// Read the live folders and record `frozen: false`. The default.

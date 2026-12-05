@@ -215,7 +215,7 @@ public enum SampleCheck {
             if length > 0 {
                 var names = [CChar](repeating: 0, count: length)
                 let used = listxattr(url.path, &names, length, XATTR_NOFOLLOW)
-                for name in names.prefix(max(used, 0)).split(separator: 0).map({ String(cString: Array($0) + [0]) })
+                for name in names.prefix(max(used, 0)).split(separator: 0).map({ String(decoding: $0.map(UInt8.init(bitPattern:)), as: UTF8.self) })
                 where !SampleCheck.unrestorableAttributes.contains(name) {
                     // Hashed in chunks: resource forks can be large and support offset reads.
                     var hash = SHA256(), offset = 0

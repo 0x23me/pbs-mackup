@@ -87,7 +87,7 @@ func secret(_ prompt: String) throws -> String {
     defer { memset_s(&buffer, buffer.count, 0, buffer.count) }
     if isatty(STDIN_FILENO) == 1 {
         guard readpassphrase(prompt, &buffer, buffer.count, RPP_REQUIRE_TTY) != nil else { throw Failure(description: "Nothing was entered.") }
-        let value = String(cString: buffer)
+        let value = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
         guard !value.isEmpty else { throw Failure(description: "Nothing was entered.") }
         return value
     }

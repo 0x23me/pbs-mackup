@@ -96,13 +96,13 @@ func confirmOwner(_ call: Call, to reason: String) throws {
     #endif
     let context = LAContext()
     let answered = DispatchSemaphore(value: 0)
-    var refusal: Error?
+    let answer = OSAllocatedUnfairLock(initialState: Error?.none)
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: asked) { confirmed, error in
-        if !confirmed { refusal = error ?? LAError(.authenticationFailed) }
+        if !confirmed { answer.withLock { $0 = error ?? LAError(.authenticationFailed) } }
         answered.signal()
     }
     withExtendedLifetime(context) { answered.wait() }      // the prompt dies with its context
-    if let refusal, (refusal as? LAError)?.code != .passcodeNotSet {
+    if let refusal = answer.withLock({ $0 }), (refusal as? LAError)?.code != .passcodeNotSet {
         throw Failure(description: "Nothing was done, because macOS did not confirm that it is you: \(refusal.localizedDescription)")
     }
 }
@@ -133,7 +133,7 @@ func backUp(_ config: Config, _ trigger: Trigger, readEverything: Bool = false) 
 
 /// A command. Usage text and dispatch both come from `commands`, so adding a command is one
 /// entry there.
-struct Command {
+struct Command: Sendable {
     /// argv[1]; nil for no arguments.
     let name: String?
     /// Argument synopsis for the usage text.
@@ -152,9 +152,9 @@ struct Command {
     /// Completes "… is trying to". May include call details (e.g. the restore target); the
     /// argument count has been checked by then.
     struct Reason: ExpressibleByStringLiteral {
-        let text: (Call) -> String
+        let text: @Sendable (Call) -> String
         init(stringLiteral text: String) { self.text = { _ in text } }
-        init(_ text: @escaping (Call) -> String) { self.text = text }
+        init(_ text: @escaping @Sendable (Call) -> String) { self.text = text }
     }
 
     enum Run {
@@ -162,13 +162,13 @@ struct Command {
         case backup(Trigger, readEverything: Bool)
         /// The XPC helper, started by launchd.
         case serve
-        case plain((Call) throws -> Data)
+        case plain(@Sendable (Call) throws -> Data)
         /// Needs the config, and only a sealed one.
-        case configured((Call, Config) throws -> Data)
+        case configured(@Sendable (Call, Config) throws -> Data)
     }
 }
 
-let commands: [Command] = [
+nonisolated let commands: [Command] = [
     // Backup runs and the helper are separate processes started by launchd, never via the helper.
     Command(name: nil, what: "one scheduled run (what launchd starts)", callers: [.terminal], run: .backup(.scheduled, readEverything: false)),
     Command(name: "--manual", what: "one run started by hand: ignores the battery condition and the interval",

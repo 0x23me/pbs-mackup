@@ -6,7 +6,7 @@ import Foundation
 // to decide which folders can be carried over unread, and it contains file names. So it lives
 // in `Paths.guardedSupport`, mode 0600, out of reach of other developers' apps.
 
-public enum Trigger: String, Codable { case scheduled, manual }
+public enum Trigger: String, Codable, Sendable { case scheduled, manual }
 
 public enum Outcome: String, Codable { case success, skipped, cancelled, failed }
 
@@ -116,7 +116,7 @@ public struct Running: Codable, Equatable {
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return false }
         var buffer = [CChar](repeating: 0, count: 4096)   // PROC_PIDPATHINFO_MAXSIZE
         if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
-            guard String(cString: buffer).hasSuffix("/" + program) else { return false }
+            guard buffer.withUnsafeBufferPointer({ String(cString: $0.baseAddress!) }).hasSuffix("/" + program) else { return false }
         } else {
             // No path: the program's file was deleted while it runs, as when an update replaced
             // the app under a run. The kernel still has the name it was started under (cut to

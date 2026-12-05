@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 /// The encryption key in the Keychain: create, import, export. Only the run tool calls these,
 /// since it owns the Keychain items.
@@ -190,7 +191,7 @@ public enum KeyStore {
 /// Fetches a server's TLS certificate, to show its fingerprint when the client won't trust it
 /// on its own.
 public enum ServerCertificate {
-    public struct Info: Codable, Equatable {
+    public struct Info: Codable, Equatable, Sendable {
         /// SHA-256, formatted as the client and the PBS dashboard show it.
         public let fingerprint: String
         /// Whether the client trusts it without a pinned fingerprint.
@@ -225,14 +226,14 @@ public enum ServerCertificate {
     }
 
     private final class Probe: NSObject, URLSessionDelegate {
-        var info: Info?
+        let info = OSAllocatedUnfairLock<Info?>(initialState: nil)
         func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             if let trust = challenge.protectionSpace.serverTrust,
                let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first {
                 let digest = SHA256.hash(data: SecCertificateCopyData(leaf) as Data)
-                info = Info(fingerprint: digest.hex(separator: ":"),
-                            trusted: ServerCertificate.accepted(trust))
+                let found = Info(fingerprint: digest.hex(separator: ":"), trusted: ServerCertificate.accepted(trust))
+                info.withLock { $0 = found }
             }
             completionHandler(.cancelAuthenticationChallenge, nil)     // inspect only, never send a request
         }
@@ -247,7 +248,7 @@ public enum ServerCertificate {
         let session = URLSession(configuration: configuration, delegate: probe, delegateQueue: nil)
         _ = try? await session.data(from: url)
         session.invalidateAndCancel()
-        return probe.info
+        return probe.info.withLock { $0 }
     }
 }
 

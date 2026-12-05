@@ -6,7 +6,7 @@ import UserNotifications
 
 @main
 enum Main {
-    static func main() {
+    @MainActor static func main() {
         #if DEBUG
         if let at = CommandLine.arguments.firstIndex(of: "--render") {
             Render.run(Array(CommandLine.arguments[(at + 1)...]))
@@ -107,6 +107,7 @@ private struct MenuBarLabel: View {
 }
 
 /// Watches the state file and backs the menu's actions.
+@MainActor
 final class StatusModel: ObservableObject {
     enum Status { case notSetUp, idle, running, waiting, paused, failing }
 
@@ -150,7 +151,7 @@ final class StatusModel: ObservableObject {
         for folder in Set([Paths.support.path, Paths.guardedSupport.path]) {
             watchers.append(FolderWatcher(URL(fileURLWithPath: folder)) { [weak self] in self?.reload() })
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.reload() }
+        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.reload() } }
         timer?.tolerance = 10
         reload()
     }
@@ -209,13 +210,12 @@ final class StatusModel: ObservableObject {
         var notices = defaults.data(forKey: "notices").flatMap { try? JSONDecoder().decode(Notices.self, from: $0) } ?? Notices()
         guard let notice = notices.check(state) else { return }
         defaults.set(try? JSONEncoder().encode(notices), forKey: "notices")
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = notice.title
             content.body = notice.body
-            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }
 

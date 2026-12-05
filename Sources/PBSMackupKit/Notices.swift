@@ -8,7 +8,7 @@ import Foundation
 /// runs retry early with growing backoff (`State.nextRun`), so 3 failures in a row span most of
 /// an hour unless the backup interval is shorter.
 public struct Notices: Codable, Equatable {
-    public struct Notice: Equatable {
+    public struct Notice: Equatable, Sendable {
         public let title: String
         public let body: String
     }

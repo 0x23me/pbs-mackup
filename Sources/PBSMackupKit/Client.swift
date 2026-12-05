@@ -1,10 +1,11 @@
 import Foundation
+import os
 import Security
 
 /// Runs the bundled `proxmox-backup-client`.
 /// Secrets never go in argv or env vars, which any process of the same user can read: the key
 /// is passed on stdin (`--keyfd 0`), the token on its own fd (`PBS_PASSWORD_FD`).
-public struct Client {
+public struct Client: Sendable {
     public typealias Failure = PBSMackupKit.Failure
 
     public let config: Config
@@ -318,7 +319,7 @@ public struct Client {
 
     // MARK: - Browsing and restoring
 
-    public struct Snapshot: Codable, Equatable, Identifiable {
+    public struct Snapshot: Codable, Equatable, Identifiable, Sendable {
         public var id: String { name }
         /// `host/<id>/<time>`.
         public let name: String
@@ -330,7 +331,7 @@ public struct Client {
         public var hasSettings = false
     }
 
-    public struct Entry: Codable, Equatable, Identifiable {
+    public struct Entry: Codable, Equatable, Identifiable, Sendable {
         public var id: String { name }
         public let name: String
         public let type: String
@@ -397,7 +398,7 @@ public struct Client {
     }
 
     /// A file state that differs from the previous one in size or mtime.
-    public struct Version: Codable, Equatable, Identifiable {
+    public struct Version: Codable, Equatable, Identifiable, Sendable {
         public var id: String { snapshot }
         /// The oldest snapshot with this state.
         public let snapshot: String
@@ -412,25 +413,25 @@ public struct Client {
         try Client.check(archives: [archive])
         let parent = (path as NSString).deletingLastPathComponent, name = (path as NSString).lastPathComponent
         let snapshots = try snapshots().filter { $0.archives.contains(archive) }
-        var entries = [Entry?](repeating: nil, count: snapshots.count)
-        var failure: Error?
-        let lock = NSLock()
+        let seen = OSAllocatedUnfairLock(initialState: (entries: [Entry?](repeating: nil, count: snapshots.count), failure: Error?.none))
         // One client per snapshot, a few at a time.
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 4
         for (index, snapshot) in snapshots.enumerated() {
             queue.addOperation {
                 let listed = Result { try self.list(snapshot: snapshot.name, archive: archive, path: parent) }
-                lock.lock(); defer { lock.unlock() }
-                switch listed {
-                case .success(let found): entries[index] = found.first { $0.name == name }
-                // A missing path just means the folder didn't exist yet. Any other error (e.g. the
-                // server went away) must surface, or versions would silently go missing.
-                case .failure(let error): if !Client.isMissingPath(error) { failure = failure ?? error }
+                seen.withLock {
+                    switch listed {
+                    case .success(let found): $0.entries[index] = found.first { $0.name == name }
+                    // A missing path just means the folder didn't exist yet. Any other error (e.g.
+                    // the server went away) must surface, or versions would silently go missing.
+                    case .failure(let error): if !Client.isMissingPath(error) { $0.failure = $0.failure ?? error }
+                    }
                 }
             }
         }
         queue.waitUntilAllOperationsAreFinished()
+        let (entries, failure) = seen.withLock { $0 }
         if let failure { throw failure }
         return Client.versions(in: Array(zip(snapshots, entries)))
     }

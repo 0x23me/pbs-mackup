@@ -104,7 +104,7 @@ enum Tree {
     private static func removeACL(of name: String, in parent: Int32) {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard geteuid() != 0, fcntl(parent, F_GETPATH, &buffer) == 0, let none = acl_init(0) else { return }
-        acl_set_link_np(String(cString: buffer) + "/" + name, ACL_TYPE_EXTENDED, none)
+        acl_set_link_np(buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) } + "/" + name, ACL_TYPE_EXTENDED, none)
         acl_free(UnsafeMutableRawPointer(none))
     }
 

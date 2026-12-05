@@ -295,7 +295,7 @@ enum RestoreDaemon {
     }
 
     /// Resumes the continuation at most once: both a reply and the connection error can arrive.
-    private final class Once<T>: @unchecked Sendable {
+    private final class Once<T: Sendable>: @unchecked Sendable {
         private var waiting: CheckedContinuation<T, Error>?
         private let lock = NSLock()
         init(_ waiting: CheckedContinuation<T, Error>) { self.waiting = waiting }
@@ -308,7 +308,7 @@ enum RestoreDaemon {
         }
     }
 
-    private static func ask<T>(_ body: @escaping (RestoreProtocol, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
+    private static func ask<T: Sendable>(_ body: @escaping (RestoreProtocol, @escaping (Result<T, Error>) -> Void) -> Void) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             let once = Once(continuation)
             let connection = NSXPCConnection(machServiceName: Identity.restoreLabel, options: .privileged)

@@ -19,7 +19,7 @@ private func membershipID(ofUUID uuid: UnsafePointer<UInt8>, _ id: UnsafeMutable
 /// works on it via fds, never paths (`Tree`), so whoever owns folders along the way can't
 /// redirect it.
 public enum HomeRestore {
-    public struct Account {
+    public struct Account: Sendable {
         public let name: String
         public let uid: uid_t
         public let home: URL

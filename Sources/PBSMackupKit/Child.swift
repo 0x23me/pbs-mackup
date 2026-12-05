@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// A child process started with `posix_spawn` rather than Foundation's `Process`, because:
 /// - `Process` converts argv to decomposed (NFD) Unicode, but the client compares names byte for
@@ -8,7 +9,9 @@ import Foundation
 ///
 /// argv and env vars are passed byte for byte. The child inherits none of our other open fds and
 /// none of our ignored or blocked signals.
-public final class Child {
+///
+/// Sendable by hand: what changes after `init` (`inputs`, `status`) is only touched under `lock`.
+public final class Child: @unchecked Sendable {
     public let pid: pid_t
     /// stdout, plus stderr with `mergingErrors`, in the order written.
     public let output: FileHandle
@@ -235,17 +238,21 @@ public final class Child {
 
     /// Like `finish()`, but streams stdout to `take` in chunks instead of buffering it.
     public func finish(output take: (Data) -> Void) -> (status: Int32, errors: Data) {
-        var complaints = Data()
+        let complaints = OSAllocatedUnfairLock(initialState: Data())
         // A dedicated thread, not a dispatch queue: the read blocks for the child's lifetime, and
         // if all queue threads are blocked by waiting callers (tests on few-core machines) the
         // block never starts and `finish` hangs.
         let done = DispatchSemaphore(value: 0)
         if let errors {
-            let reader = Thread { complaints = errors.readDataToEndOfFile(); done.signal() }
+            let reader = Thread {
+                let read = errors.readDataToEndOfFile()
+                complaints.withLock { $0 = read }
+                done.signal()
+            }
             reader.start()
         } else { done.signal() }
         while case let piece = output.availableData, !piece.isEmpty { take(piece) }
         done.wait()
-        return (wait(), complaints)
+        return (wait(), complaints.withLock { $0 })
     }
 }

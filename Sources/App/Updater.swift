@@ -133,6 +133,7 @@ struct UpdateBeforeRestore: Equatable {
 /// In-app updates through Sparkle. One for the app, not per window. Sparkle owns its windows,
 /// its schedule and the owner's two choices; this class decides when an install may start (see
 /// `Activity`) and tells the menu and the Updates tab what Sparkle is up to.
+@MainActor
 final class Updater: NSObject, ObservableObject {
     static let shared = Updater()
 
@@ -168,7 +169,6 @@ final class Updater: NSObject, ObservableObject {
     private(set) var feed: String?
 
     private var controller: SPUStandardUpdaterController?
-    private var observations: [NSKeyValueObservation] = []
     /// Sparkle's block that installs and relaunches, kept while the install is held back.
     private var install: (() -> Void)?
     private var installIsAutomatic = false
@@ -185,12 +185,10 @@ final class Updater: NSObject, ObservableObject {
         let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
         self.controller = controller
         let updater = controller.updater
-        observations = [
-            updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] updater, _ in self?.canCheck = updater.canCheckForUpdates },
-            updater.observe(\.automaticallyChecksForUpdates, options: [.initial, .new]) { [weak self] updater, _ in self?.checksAutomatically = updater.automaticallyChecksForUpdates },
-            updater.observe(\.automaticallyDownloadsUpdates, options: [.initial, .new]) { [weak self] updater, _ in self?.installsAutomatically = updater.automaticallyDownloadsUpdates },
-            updater.observe(\.lastUpdateCheckDate, options: [.initial, .new]) { [weak self] updater, _ in self?.lastCheck = updater.lastUpdateCheckDate },
-        ]
+        updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheck)
+        updater.publisher(for: \.automaticallyChecksForUpdates).assign(to: &$checksAutomatically)
+        updater.publisher(for: \.automaticallyDownloadsUpdates).assign(to: &$installsAutomatically)
+        updater.publisher(for: \.lastUpdateCheckDate).assign(to: &$lastCheck)
         enabled = true
         // Sparkle checks on its own schedule, and only once the owner has agreed.
         controller.startUpdater()
@@ -394,7 +392,9 @@ extension Updater: SPUUpdaterDelegate {
     }
 }
 
-extension Updater: SPUStandardUserDriverDelegate {
+// Sparkle's header doesn't say so, but its user driver lives on the main thread and calls its
+// delegate there. `@preconcurrency` has that checked when a call comes in.
+extension Updater: @preconcurrency SPUStandardUserDriverDelegate {
     /// For an app without a Dock icon, Sparkle would otherwise open the update window out of
     /// nowhere when a scheduled check finds something. The menu shows a row instead.
     var supportsGentleScheduledUpdateReminders: Bool { true }

@@ -33,7 +33,7 @@ private let key = Data(repeating: 7, count: 32).base64EncodedString()
     #expect(throws: UpdateConfiguration.Problem.self) { try UpdateConfiguration.read(["SUFeedURL": feed]) }
 }
 
-@Test func anUpdaterWithoutAFeedStaysOff() {
+@MainActor @Test func anUpdaterWithoutAFeedStaysOff() {
     let updater = Updater()
     updater.start(info: [:])
     #expect(!updater.enabled && updater.problem == nil && updater.row == nil && !updater.sessionInProgress)
@@ -45,7 +45,7 @@ private let key = Data(repeating: 7, count: 32).base64EncodedString()
 
 /// Sparkle takes a feed address from the app's saved settings before Info.plist, and any
 /// program of the user can write those. Asked first, the updater names the build's own feed.
-@Test func theFeedIsTheOneBuiltIntoTheApp() {
+@MainActor @Test func theFeedIsTheOneBuiltIntoTheApp() {
     let feed = "https://github.com/0x23me/pbs-mackup/releases/latest/download/appcast.xml"
     let updater = Updater()
     #expect(updater.feed == nil)
@@ -62,7 +62,7 @@ private let key = Data(repeating: 7, count: 32).base64EncodedString()
 
 /// Sparkle calls its delegates by these Objective-C names and skips what isn't there, so a
 /// method renamed here or by a newer Sparkle would silently stop being asked.
-@Test func theUpdaterAnswersWhatSparkleAsks() {
+@MainActor @Test func theUpdaterAnswersWhatSparkleAsks() {
     let updater = Updater()
     for name in [
         "feedURLStringForUpdater:",
@@ -101,6 +101,7 @@ private let key = Data(repeating: 7, count: 32).base64EncodedString()
 
 /// An updater with made-up surroundings: what the app is doing, a lock file of its own, and a
 /// count of quits instead of quitting.
+@MainActor
 private final class Surroundings {
     var activity = Activity()
     var quits = 0
@@ -143,7 +144,7 @@ private final class Surroundings {
     }
 }
 
-@Test func anInstallTheOwnerChoseGoesAheadWhenNothingIsGoingOn() {
+@MainActor @Test func anInstallTheOwnerChoseGoesAheadWhenNothingIsGoingOn() {
     let here = Surroundings()
     var installed = 0
     #expect(here.soon { !here.updater.postpones(version: "0.8.0") { installed += 1 } || installed > 0 })
@@ -156,7 +157,7 @@ private final class Surroundings {
     #expect(here.soon { here.runCouldStart })
 }
 
-@Test func anInstallTheOwnerChoseWaitsForTheBackup() {
+@MainActor @Test func anInstallTheOwnerChoseWaitsForTheBackup() {
     let here = Surroundings()
     here.activity.backup = true
     var installed = 0
@@ -176,7 +177,7 @@ private final class Surroundings {
     #expect(installed == 1)
 }
 
-@Test func anInstallDoesNotStartUnderARunThatJustBegan() {
+@MainActor @Test func anInstallDoesNotStartUnderARunThatJustBegan() {
     let here = Surroundings()
     // The state file doesn't show the run yet, but it has the lock.
     let run = here.startRun()
@@ -189,7 +190,7 @@ private final class Surroundings {
     #expect(here.soon { here.updater.activityChanged(); return installed == 1 })
 }
 
-@Test func anAutomaticInstallAlsoWaitsForTheAppsWindows() {
+@MainActor @Test func anAutomaticInstallAlsoWaitsForTheAppsWindows() {
     let here = Surroundings()
     here.activity.windows = true
     var installed = 0
@@ -204,7 +205,7 @@ private final class Surroundings {
 }
 
 /// From the restore window, which is itself one of the windows the install waits for.
-@Test func anInstallThatWaitsForTheAppsWindowsGoesAheadWhenTheOwnerAsks() {
+@MainActor @Test func anInstallThatWaitsForTheAppsWindowsGoesAheadWhenTheOwnerAsks() {
     let here = Surroundings()
     here.updater.installHeldBack()      // nothing waits: nothing happens
     #expect(here.updater.hold == nil && here.updater.row == nil)
@@ -228,7 +229,7 @@ private final class Surroundings {
     #expect(other.soon { other.updater.installHeldBack(); return installedThere == 1 })
 }
 
-@Test func anAutomaticInstallGoesAheadAtOnceWhenNothingIsGoingOn() {
+@MainActor @Test func anAutomaticInstallGoesAheadAtOnceWhenNothingIsGoingOn() {
     let here = Surroundings()
     var installed = 0
     here.updater.takeOver(version: "0.8.0") { installed += 1 }
@@ -236,7 +237,7 @@ private final class Surroundings {
     #expect(!here.runCouldStart)
 }
 
-@Test func nothingIsCheckedDuringAFullRestore() {
+@MainActor @Test func nothingIsCheckedDuringAFullRestore() {
     let here = Surroundings()
     #expect(here.updater.mayCheck())
     here.activity.restore = true
@@ -273,7 +274,7 @@ private final class Surroundings {
     #expect(!Activity.defersQuit(bySystem: false, backup: true, downloaded: false))    // nothing is installed at quit
 }
 
-@Test func aDeferredQuitHappensWhenTheBackupHasEnded() {
+@MainActor @Test func aDeferredQuitHappensWhenTheBackupHasEnded() {
     let here = Surroundings()
     here.activity.backup = true
     #expect(!here.updater.defersQuit(bySystem: false))          // no update downloaded: quit now
@@ -291,7 +292,7 @@ private final class Surroundings {
     #expect(!here.updater.defersQuit(bySystem: false))
 }
 
-@Test func aDeferredQuitHappensWhenTheUpdateIsGone() {
+@MainActor @Test func aDeferredQuitHappensWhenTheUpdateIsGone() {
     let here = Surroundings()
     here.activity.backup = true
     here.updater.didDownload(version: "0.8.0")
@@ -327,7 +328,7 @@ private final class Surroundings {
     #expect(UpdateRow.make(found: nil, hold: nil, quitDeferred: true) == UpdateRow(title: "Quits after the backup", trailing: ""))
 }
 
-@Test func theUpdatesTabSaysWhenNothingWasCheckedYet() {
+@MainActor @Test func theUpdatesTabSaysWhenNothingWasCheckedYet() {
     #expect(UpdatesTab.lastCheck(nil) == "Never")
     #expect(UpdatesTab.lastCheck(Date(timeIntervalSince1970: 0)) != "Never")
     #expect(SettingsModel.Tab.updates != SettingsModel.Tab.beta)

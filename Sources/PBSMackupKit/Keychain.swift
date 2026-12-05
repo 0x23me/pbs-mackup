@@ -13,7 +13,7 @@ import Security
 /// profiled run tool migrates items out of it (`get`), so older run tools find nothing there.
 /// Items from before 0.2 (stored under the bundle ID as service) are not migrated.
 public enum Keychain {
-    public enum Item: String, CaseIterable {
+    public enum Item: String, CaseIterable, Sendable {
         case token
         case encryptionKey = "encryption-key"
     }
@@ -198,7 +198,7 @@ public enum Keychain {
 
     /// Login-keychain calls that need deprecated APIs with no replacement. Called through a
     /// protocol to keep the build free of deprecation warnings.
-    private protocol Unasked {
+    private protocol Unasked: Sendable {
         func withoutQuestions<T>(_ work: () throws -> T) rethrows -> T
         func remove(_ found: CFTypeRef) -> OSStatus
     }

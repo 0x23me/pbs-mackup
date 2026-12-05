@@ -6,7 +6,10 @@ import Foundation
 ///
 /// The folder may not exist yet or may be deleted and recreated; meanwhile the nearest existing
 /// ancestor is watched. Stops on deinit.
-public final class FolderWatcher {
+///
+/// Sendable by hand: `init` touches the state only until it resumes the source, and after that
+/// only what runs on `queue` does.
+public final class FolderWatcher: @unchecked Sendable {
     private let folder: URL
     private let queue: DispatchQueue
     private let changed: () -> Void
@@ -37,7 +40,8 @@ public final class FolderWatcher {
             file = open(path, O_EVTONLY)
         }
         guard file >= 0 else { return }
-        found = path == folder.path
+        let found = path == folder.path
+        self.found = found
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: file, eventMask: [.write, .delete, .rename], queue: queue)
         source.setEventHandler { [weak self] in self?.event() }
         source.setCancelHandler { close(file) }

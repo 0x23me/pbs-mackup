@@ -8,6 +8,7 @@ import SwiftUI
 /// `PBSMackup --render settings <file.png> [backup|server|key]` renders a window's content to a
 /// PNG and exits, without the menu bar item, Keychain or launchd job.
 /// PBS_MACKUP_RENDER_SOURCES sets the backed-up folders.
+@MainActor
 enum Render {
     static var active = false
 
@@ -20,7 +21,7 @@ enum Render {
         switch arguments[0] {
         case "timeline": (view, size) = (AnyView(TimelineView()), NSSize(width: 940, height: 700))
         case "login-items":
-            let preview = MainActor.assumeIsolated { LoginItemsView.preview(arguments.dropFirst(2).first) }
+            let preview = LoginItemsView.preview(arguments.dropFirst(2).first)
             (view, size) = (AnyView(LoginItemsView(request: preview.request, preview: preview.model)), NSSize(width: 520, height: 480))
         case "restore": (view, size) = (AnyView(RestoreView(preview: RestoreView.previewState(arguments.dropFirst(2).first))), NSSize(width: 600, height: 640))
         default: (view, size) = (AnyView(SettingsView()), NSSize(width: 940, height: 700))
@@ -107,7 +108,7 @@ enum Shot {
 
     /// Screenshot of the window with frame and shadow (no permission needed for own windows).
     /// `CGWindowListCreateImage` is gone from the SDK but still exists at runtime, hence dlsym.
-    private static func picture(of window: NSWindow) -> CGImage? {
+    @MainActor private static func picture(of window: NSWindow) -> CGImage? {
         typealias Function = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
         guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
         let including: UInt32 = 1 << 3, bestResolution: UInt32 = 1 << 3

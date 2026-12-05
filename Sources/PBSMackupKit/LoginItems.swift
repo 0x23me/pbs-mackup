@@ -1,11 +1,12 @@
 import AppKit
 import CoreServices
+import os
 
 /// The user's "Open at Login" list, via Apple Events to System Events. This needs a one-time
 /// Automation consent. Only the app prompts (`permission(ask: true)`); the grant also covers the
 /// run tool, which macOS attributes to the app. Runs only check, so they never prompt.
 public enum LoginItems {
-    public enum Permission: Equatable {
+    public enum Permission: Equatable, Sendable {
         case granted
         case notAsked
         /// Declined, or turned off in System Settings.
@@ -146,11 +147,11 @@ public enum LoginItems {
         configuration.activates = false
         configuration.addsToRecentItems = false
         let done = DispatchSemaphore(value: 0)
-        var launched = false
+        let launched = OSAllocatedUnfairLock(initialState: false)
         NSWorkspace.shared.openApplication(at: url, configuration: configuration) { app, _ in
-            launched = app != nil
+            launched.withLock { $0 = app != nil }
             done.signal()
         }
-        return done.wait(timeout: .now() + 5) == .success && launched
+        return done.wait(timeout: .now() + 5) == .success && launched.withLock { $0 }
     }
 }

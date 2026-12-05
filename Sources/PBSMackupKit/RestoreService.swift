@@ -33,7 +33,7 @@ import Security
     func secrets(reply: @escaping (Data?, String?) -> Void)
 }
 
-public struct RestoreRequest: Codable {
+public struct RestoreRequest: Codable, Sendable {
     public var repository: String
     public var namespace: String
     public var fingerprint: String?
@@ -61,7 +61,7 @@ public struct RestoreRequest: Codable {
 
 /// Secrets entered for the restore, to store again after the swap: the old keychain stays in
 /// the aside folder, and the restored one's keychain can't be opened on this Mac.
-public struct RestoreSecrets: Codable, Equatable {
+public struct RestoreSecrets: Codable, Equatable, Sendable {
     public var token: String
     /// The key file, as in the recovery copy.
     public var key: Data
@@ -87,7 +87,7 @@ public struct RestoreSecrets: Codable, Equatable {
     }
 }
 
-public struct RestoreChoices: Codable {
+public struct RestoreChoices: Codable, Sendable {
     /// `<name>.pxar`
     public let archive: String
     public let snapshots: [Client.Snapshot]
@@ -186,7 +186,7 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
             guard let name = request.snapshot else { throw Failure(description: "No snapshot was chosen.") }
             let client = request.client
             let snapshot = try HomeRestore.choose(from: client.snapshots(group: nil), archive: archive, requested: name, group: nil)
-            var state = RestoreState(phase: .restoring, user: account.name, uid: account.uid, home: account.home.path,
+            let state = RestoreState(phase: .restoring, user: account.name, uid: account.uid, home: account.home.path,
                                      snapshot: snapshot.name, archive: archive)
             try lock.withLock {
                 if let current, current.phase != .failed {
@@ -199,13 +199,14 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
             }
             log.notice("restoring \(archive, privacy: .public) from \(snapshot.name, privacy: .public) for uid \(account.uid)")
             reply(nil)
+            let places = state.places
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 do {
-                    try HomeRestore.restore(client, snapshot: snapshot.name, archive: archive, into: state.places) { output in
+                    try HomeRestore.restore(client, snapshot: snapshot.name, archive: archive, into: places) { output in
                         if let progress = RestoreService.progress(in: output) { update { $0.progress = progress } }
                     }
-                    state.notes = try HomeRestore.adapt(state.places.restored, to: account)
-                    update { $0.phase = .waitingForLogout; $0.progress = 1; $0.notes = state.notes }
+                    let notes = try HomeRestore.adapt(places.restored, to: account)
+                    update { $0.phase = .waitingForLogout; $0.progress = 1; $0.notes = notes }
                     waitForLogout()
                 } catch {
                     log.error("restore failed: \(String(describing: error), privacy: .public)")
@@ -380,10 +381,10 @@ public final class RestoreService: NSObject, NSXPCListenerDelegate, RestoreProto
     /// authorization (enough to go from listing backups to starting), not shared. The built-in
     /// `authenticate-admin` has timeout 0, so it would already be expired when the daemon,
     /// which can't prompt, checks it.
-    static let rightDefinition: [String: Any] = [
-        "class": "user", "group": "admin", "timeout": 300, "shared": false, "allow-root": false,
-        "authenticate-user": true, "session-owner": false,
-    ]
+    static var rightDefinition: [String: Any] {
+        ["class": "user", "group": "admin", "timeout": 300, "shared": false, "allow-root": false,
+         "authenticate-user": true, "session-owner": false]
+    }
 
     /// Writes `rightDefinition` to the authorization database unless the stored rule is exactly
     /// that; returns whether it is now. Any process may add a missing right with any rule

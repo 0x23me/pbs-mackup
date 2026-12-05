@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import PBSMackupKit
 
@@ -81,8 +82,7 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
 @Test func everyChildStartedSuspendedRunsWhenItIsLetRun() throws {
     // Rarely, a resumed child never started and readers of its output hung forever.
     // `resume(within:)` reports that instead. Run many in parallel, as the test suite does.
-    let failed = NSLock(), group = DispatchGroup()
-    var problems: [String] = []
+    let problems = OSAllocatedUnfairLock(initialState: [String]()), group = DispatchGroup()
     for _ in 0..<4 {
         group.enter()
         Thread {
@@ -94,16 +94,16 @@ private func text(_ data: Data) -> String { String(decoding: data, as: UTF8.self
                     if !began { child.signal(SIGKILL) }
                     let result = child.finish()
                     if !began || result.status != 0 || text(result.output) != "ran\n" {
-                        failed.lock(); problems.append("began \(began), status \(result.status)"); failed.unlock()
+                        problems.withLock { $0.append("began \(began), status \(result.status)") }
                     }
                 } catch {
-                    failed.lock(); problems.append("\(error)"); failed.unlock()
+                    problems.withLock { $0.append("\(error)") }
                 }
             }
         }.start()
     }
     group.wait()
-    #expect(problems.isEmpty)
+    #expect(problems.withLock { $0 }.isEmpty)
 }
 
 @Test func aChildOfAParentThatIgnoresASignalStillEndsOnIt() throws {
