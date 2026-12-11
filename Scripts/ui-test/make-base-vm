@@ -41,8 +41,8 @@ end run
 EOF
     say "first start: create the user \"$user\" with automatic login and Remote Login"
     osascript - "$name" "$user" <<'EOF'
-on run {vmName, userName}
-    tell application "UTM" to start virtual machine vmName provisioning {full name:userName, username:userName, password:userName, automatic login:true, remote login:true}
+on run {vmName, accountName}
+    tell application "UTM" to start virtual machine vmName provisioning {full name:accountName, username:accountName, password:accountName, automatic login:true, remote login:true}
 end run
 EOF
 elif "$utmctl" status "$name" | grep -q stopped; then
