@@ -161,7 +161,7 @@ public final class Runner {
         save()
         // Without the snapshot there is nothing to compare with: files then "differ" or none is
         // found to check, and neither says anything about the backup.
-        if frozen, !check.mismatches.isEmpty || (check.checked == 0 && (config.sampleFiles ?? 20) > 0),
+        if frozen, !check.mismatches.isEmpty || !check.unrestored.isEmpty || (check.checked == 0 && (config.sampleFiles ?? 20) > 0),
            let removed = removedSnapshot(during: .check) {
             state.changeBase = nil
             return finish(.failed, reason: removed, step: .verify, frozen: frozen, output: output, snapshotRemoved: true)
@@ -169,9 +169,11 @@ public final class Runner {
         guard check.mismatches.isEmpty else {
             // Don't build on a backup that failed verification: next run reads everything.
             state.changeBase = nil
-            let named = check.mismatches.prefix(5).joined(separator: "; ") + (check.mismatches.count > 5 ? "; …" : "")
-            return finish(.failed, reason: "\(check.mismatches.count) of \(check.checked) files restored as a check differ from what was backed up: \(named)",
-                          step: .verify, frozen: frozen, output: output, check: check)
+            var reason = "\(check.mismatches.count) of \(check.checked) files restored as a check differ from what was backed up: \(Runner.named(check.mismatches))"
+            if !check.unrestored.isEmpty {
+                reason += ". \(check.unrestored.count) could not be restored: \(Runner.named(check.unrestored))"
+            }
+            return finish(.failed, reason: reason, step: .verify, frozen: frozen, output: output, check: check)
         }
         // The position matches this run's snapshot, so it's only a valid base paired with this
         // backup, and only once the check passed. With no position, drop the old base too: it's
@@ -183,21 +185,48 @@ public final class Runner {
         if plan.base == nil || output.result.changeList?.hasPrefix("ignored") == true {
             state.lastFullRead = start
         }
+        // Files that could not be restored say nothing about what was backed up: no file was
+        // found to differ, so the backup stays the base for the next one. But a backup that
+        // can't be restored from is a failure all the same.
+        guard check.unrestored.isEmpty else {
+            let compared = check.checked - check.unrestored.count
+            var reason = "\(check.unrestored.count) of \(check.checked) files could not be restored from the new backup to check them: \(Runner.named(check.unrestored))"
+            if compared == 1 { reason += ". The other file was restored and is identical." }
+            if compared > 1 { reason += ". The other \(compared) were restored and are identical." }
+            return finish(.failed, reason: reason, step: .verify, frozen: frozen, output: output, check: check)
+        }
         return finish(.success, reason: nil, step: nil, frozen: frozen, output: output, check: check)
     }
 
+    /// The first five of `items`, for a reason.
+    private static func named(_ items: [String]) -> String {
+        items.prefix(5).joined(separator: "; ") + (items.count > 5 ? "; …" : "")
+    }
+
+    /// What the check after a backup found. `checked` counts every file it tried to restore.
+    struct SampleResult {
+        var checked = 0
+        /// Files whose contents or metadata differ, and files the backup lost.
+        var mismatches: [String] = []
+        /// Files that could not be restored for another reason, such as a client error or an
+        /// unreachable server; nothing was compared for them.
+        var unrestored: [String] = []
+    }
+
     /// Restores a few files from the new snapshot and compares each with what was backed up.
-    private func checkSample(client: Client, snapshot: String?, root: String) -> (checked: Int, mismatches: [String]) {
+    private func checkSample(client: Client, snapshot: String?, root: String) -> SampleResult {
+        var result = SampleResult()
         let count = config.sampleFiles ?? 20
-        guard let snapshot, count > 0, !config.sources.isEmpty else { return (0, []) }
+        guard let snapshot, count > 0, !config.sources.isEmpty else { return result }
         // Restored files are plaintext copies of arbitrary home files, so restore into a
         // private folder that gets cleaned up later if this run doesn't (`Scratch`).
         let scratch: Scratch
-        do { scratch = try Scratch(.check) } catch { return (0, ["nothing could be restored: \(error)"]) }
+        do { scratch = try Scratch(.check) } catch {
+            result.unrestored = ["no folder to restore into: \(error)"]
+            return result
+        }
         let staging = scratch.folder
         defer { scratch.remove() }
-        var checked = 0
-        var mismatches: [String] = []
         let share = max(1, count / config.sources.count)
         // The picker skips excluded files, but only for exclude patterns it can evaluate.
         let judged = config.excludes.allSatisfy(SampleCheck.canJudge)
@@ -206,12 +235,12 @@ public final class Runner {
             let folder = URL(fileURLWithPath: root + path)
             for relative in SampleCheck.pick(in: folder, count: share, maxBytes: 200_000_000 / Int64(config.sources.count),
                                              excludes: config.excludes) {
-                if isCancelled { return (checked, mismatches) }
+                if isCancelled { return result }
                 let original = folder.appendingPathComponent(relative)
                 // Live folders: a file modified since the run started can't be compared.
                 if root.isEmpty, let modified = try? original.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                    modified >= start { continue }
-                let target = staging.appendingPathComponent("\(checked)")
+                let target = staging.appendingPathComponent("\(result.checked)")
                 do {
                     try SampleCheck.restore(relative, in: folder, into: target) { item, into in
                         _ = try client.capture(["catalog", "extract", snapshot, Config.archiveName(for: path), Client.pathArgument(item), into.path])
@@ -219,19 +248,24 @@ public final class Runner {
                 } catch {
                     // A missing file is only OK if the picker couldn't judge the excludes or
                     // `mayBeAbsent` allows it; otherwise the backup lost it.
-                    if Client.isMissingPath(error),
-                       !judged || SampleCheck.mayBeAbsent(relative, in: folder, liveSince: root.isEmpty ? start : nil) { continue }
-                    checked += 1
-                    mismatches.append("\(relative) (cannot be restored: \(error))")
+                    if Client.isMissingPath(error) {
+                        if !judged || SampleCheck.mayBeAbsent(relative, in: folder, liveSince: root.isEmpty ? start : nil) { continue }
+                        result.checked += 1
+                        result.mismatches.append("\(relative) (cannot be restored: \(error))")
+                    } else {
+                        result.checked += 1
+                        result.unrestored.append("\(relative) (\(error))")
+                    }
+                    log("could not restore \(relative) to check it: \(error)")
                     continue
                 }
-                checked += 1
+                result.checked += 1
                 let differences = SampleCheck.differences(original: original, restored: target.appendingPathComponent(original.lastPathComponent))
-                if !differences.isEmpty { mismatches.append("\(relative) (\(differences.joined(separator: ", ")))") }
+                if !differences.isEmpty { result.mismatches.append("\(relative) (\(differences.joined(separator: ", ")))") }
                 log("checked \(relative): \(differences.isEmpty ? "identical" : differences.joined(separator: ", "))")
             }
         }
-        return (checked, mismatches)
+        return result
     }
 
     private func realPath(_ source: String) -> String { Config.realPath(source) }
@@ -430,12 +464,13 @@ public final class Runner {
     }
 
     private func finish(_ outcome: Outcome, reason: String?, step: Step?, frozen: Bool, output: ClientOutput,
-                        check: (checked: Int, mismatches: [String])? = nil, snapshotRemoved: Bool = false) -> Exit {
+                        check: SampleResult? = nil, snapshotRemoved: Bool = false) -> Exit {
         // A run that fails verification still created a snapshot; record it.
         let record = RunRecord(start: start, end: Date(), trigger: trigger, outcome: outcome, reason: reason, step: step,
                                snapshot: outcome == .success || step == .verify ? output.snapshot : nil, frozen: frozen,
                                result: output.result, checkedFiles: check?.checked,
                                mismatches: check.flatMap { $0.mismatches.isEmpty ? nil : $0.mismatches },
+                               unrestored: check.flatMap { $0.unrestored.isEmpty ? nil : $0.unrestored },
                                changes: changes, log: logURL?.path, snapshotRemoved: snapshotRemoved ? true : nil)
         log("run \(outcome.rawValue)\(reason.map { ": " + $0 } ?? "")")
         state.finish(record)

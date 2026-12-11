@@ -32,8 +32,11 @@ public struct RunRecord: Codable, Equatable {
     public var result: BackupResult
     /// Files restored from the new snapshot and compared after upload.
     public var checkedFiles: Int?
-    /// Files that differed, with what differed.
+    /// Files that differed, with what differed, and files the backup lost.
     public var mismatches: [String]?
+    /// Files the check could not restore for another reason, with the error. They were not
+    /// compared, so they don't count against the backup's contents.
+    public var unrestored: [String]?
     /// Whether the change log was used, or why everything was read.
     public var changes: String?
     public var log: String?

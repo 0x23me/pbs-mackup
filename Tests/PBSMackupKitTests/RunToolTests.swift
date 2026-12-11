@@ -80,7 +80,8 @@ private let stub = #"""
         close(token);
 
         /* catalog extract <snapshot> <archive> <path> <target>: a copy of the source file, with
-           all metadata; PBS_MACKUP_STUB_EXTRACT=alter changes its first byte and nothing else. */
+           all metadata; PBS_MACKUP_STUB_EXTRACT=alter changes its first byte and nothing else,
+           refuse-tagged fails on tagged.txt the way the client failed on a tracked document. */
         if (argc > 6 && !strcmp(argv[1], "catalog") && !strcmp(argv[2], "extract")) {
             char restored[4096];
             const char *alter = getenv("PBS_MACKUP_STUB_EXTRACT");
@@ -88,6 +89,10 @@ private let stub = #"""
             /* The path comes with a slash in front (Client.pathArgument), which the client drops. */
             char *item = argv[5];
             while (*item == '/') item++;
+            if (alter && !strcmp(alter, "refuse-tagged") && !strcmp(item, "tagged.txt")) {
+                fprintf(stderr, "Error: error extracting %s - Darwin flags 0x40 require an explicit restore policy\n", item);
+                return 255;
+            }
             snprintf(path, sizeof path, "%s/Source/%s", home, item);
             snprintf(restored, sizeof restored, "%s/%s", argv[6], basename(item));
             mkdir(argv[6], 0700);
@@ -229,7 +234,8 @@ private final class Fixture {
             .appendingPathComponent(".build/debug/pbs-mackup-run")
     }
 
-    /// Stub restore behaviour: nil for a faithful copy, "alter" for a modified one.
+    /// Stub restore behaviour: nil for a faithful copy, "alter" for a modified one,
+    /// "refuse-tagged" for a client error on tagged.txt.
     var extract: String?
 
     /// `adding`: extra env vars, e.g. `PBS_MACKUP_APP`.
@@ -626,6 +632,29 @@ struct RunToolTests {
         #expect(fixture.state.lastSuccess == nil)
         #expect(!fixture.mounted)
         #expect(localSnapshots() == before)
+    }
+
+    /// #7: a file the client failed to restore was reported as one that differs, and the next
+    /// backup read everything.
+    @Test func aSampleThatCannotBeRestoredFailsTheRunButNothingIsSaidToDiffer() throws {
+        let fixture = try Fixture()
+        fixture.extract = "refuse-tagged"
+        let result = try fixture.run("ok")
+        #expect(result.status == Runner.Exit.failed.rawValue)
+        let record = try #require(fixture.state.last)
+        #expect(record.outcome == .failed)
+        #expect(record.step == .verify)
+        #expect(record.checkedFiles == 2)
+        #expect(record.mismatches == nil)
+        #expect(record.unrestored == ["tagged.txt (error extracting tagged.txt - Darwin flags 0x40 require an explicit restore policy)"])
+        #expect(record.reason == "1 of 2 files could not be restored from the new backup to check them: tagged.txt "
+                + "(error extracting tagged.txt - Darwin flags 0x40 require an explicit restore policy). "
+                + "The other file was restored and is identical.")
+        #expect(fixture.state.consecutiveFailures == 1)
+        #expect(fixture.state.lastSuccess == nil)
+        // No file differs, so the next backup builds on this one.
+        #expect(fixture.state.changeBase?.snapshot == "host/test-mac/2026-01-02T03:04:05Z")
+        #expect(!fixture.mounted)
     }
 
     @Test func aFileTheBackupLostFailsTheRunWhateverTheOwnerLeavesOut() throws {
