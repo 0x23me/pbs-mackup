@@ -17,6 +17,8 @@
 #                                Scripts/ui-test/README.md, "The server")
 #   PBS_MACKUP_RUN_TOOL_PROFILE  the run tool's provisioning profile (required, see bundle.sh)
 #   PBS_MACKUP_CLIENT            another client binary (see bundle.sh)
+#   PBS_MACKUP_UITEST_VM_HOST    the Mac whose UTM holds the base VM, if not this one (see
+#                                Scripts/ui-test/README.md, "VMs on another Mac")
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
@@ -28,7 +30,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep) keep=1; shift ;;
         --base) base="$2"; shift 2 ;;
-        -h|--help) sed -n '2,21s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23s/^# \{0,1\}//p' "$0"; exit 0 ;;
         *) echo "unknown option $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -37,7 +39,7 @@ done
 [ -n "${PBS_MACKUP_RUN_TOOL_PROFILE:-}" ] || {
     echo "the test runs the release build: name the run tool's provisioning profile in PBS_MACKUP_RUN_TOOL_PROFILE" >&2; exit 2; }
 
-utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+utm="$here/../ui-test/utm"
 versions=(9.0.0 9.0.1 9.0.2 9.0.3)
 port=8123
 stamp="$(date +%Y%m%d-%H%M%S)"
@@ -51,6 +53,8 @@ clone=""; host=""; verdict="fail"; failed_at=""
 
 say() { printf '\n== %s\n' "$*"; }
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+# VMs on another Mac (PBS_MACKUP_UITEST_VM_HOST) are reached through it.
+[ -z "${PBS_MACKUP_UITEST_VM_HOST:-}" ] || ssh_options+=(-o "ProxyJump=$PBS_MACKUP_UITEST_VM_HOST")
 vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
 desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
 token() { bash -c "$token_from"; }
@@ -60,10 +64,10 @@ finish() {
     trap - EXIT
     if [ -n "$clone" ]; then
         if [ "$verdict" != pass ] && [ "$keep" = 1 ]; then
-            say "kept the clone \"$clone\" at $host; delete it with: $utmctl delete \"$clone\""
+            say "kept the clone \"$clone\" at $host; delete it with: Scripts/ui-test/utm delete \"$clone\""
         else
-            "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
-            "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+            "$utm" stop "$clone" --kill >/dev/null 2>&1 || true
+            "$utm" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
         fi
     fi
     if [ "$verdict" = pass ]; then say "PASS  ($results)"; else say "FAIL${failed_at:+ at: $failed_at}  ($results)"; [ "$status" != 0 ] || status=1; fi
@@ -116,13 +120,13 @@ tar -cf "$stage/releases.tar" -C "$stage" releases
 
 say "clone and start the VM"
 failed_at="starting the VM"
-"$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+"$utm" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
 # Not a name the UI test's own runs use: those delete what they find under theirs.
 clone="mackup-update-test-$stamp"
-"$utmctl" clone "$base" --name "$clone"
-"$utmctl" start "$clone"
+"$utm" clone "$base" --name "$clone"
+"$utm" start "$clone"
 for _ in $(seq 60); do
-    host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+    host="$("$utm" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
     [ -z "$host" ] || break
     sleep 5
 done

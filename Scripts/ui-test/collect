@@ -7,6 +7,8 @@
 set -uo pipefail
 target="$1"; uid="$2"; id="$3"; results="$4"
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+# VMs on another Mac (PBS_MACKUP_UITEST_VM_HOST) are reached through it.
+[ -z "${PBS_MACKUP_UITEST_VM_HOST:-}" ] || ssh_options+=(-o "ProxyJump=$PBS_MACKUP_UITEST_VM_HOST")
 vm() { ssh "${ssh_options[@]}" "$target" "$@"; }
 
 if [ -d "$results/result.xcresult" ]; then

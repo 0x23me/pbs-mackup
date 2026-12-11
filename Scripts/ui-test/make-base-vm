@@ -7,7 +7,7 @@
 #
 # Needs UTM 5 on macOS 27 or later and a restore image of macOS 27 or later (UTM's unattended
 # setup doesn't work below that), and Xcode in /Applications on this Mac, which is copied in.
-# One step is left for the owner afterwards: Full Disk Access for the app (see README.md).
+# One step comes afterwards, with the signed app: Full Disk Access for it (see README.md).
 #
 # Environment:
 #   PBS_MACKUP_UITEST_BASE     name of the VM (default mackup-uitest-base)
@@ -110,12 +110,14 @@ say "copy Xcode in (several GB) and set it up for UI tests"
 if ! vm 'test -d /Applications/Xcode.app'; then
     tar -C /Applications -cf - Xcode.app | vm 'sudo tar -C /Applications -xf -'
 fi
+# automationmodetool asks for the password of the user who runs it, even under sudo; root has
+# none, the test user's is empty.
 vm "sudo xcode-select -s /Applications/Xcode.app
     sudo xcodebuild -license accept
     sudo xcodebuild -runFirstLaunch
     sudo DevToolsSecurity -enable > /dev/null
     sudo dseditgroup -o edit -a $user -t user _developer
-    sudo automationmodetool enable-automationmode-without-authentication
+    printf '\\n' | automationmodetool enable-automationmode-without-authentication
     xcodebuild -version | head -1; automationmodetool"
 
 say "shut down"

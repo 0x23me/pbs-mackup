@@ -16,6 +16,8 @@
 #                                the server to test against (required, see
 #                                Scripts/ui-test/README.md, "The server")
 #   PBS_MACKUP_REPOSITORY        the GitHub repository with the releases (default 0x23me/pbs-mackup)
+#   PBS_MACKUP_UITEST_VM_HOST    the Mac whose UTM holds the base VM, if not this one (see
+#                                Scripts/ui-test/README.md, "VMs on another Mac")
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
@@ -24,7 +26,7 @@ repository="${PBS_MACKUP_UITEST_REPOSITORY:-}"; namespace="${PBS_MACKUP_UITEST_N
 token_from="${PBS_MACKUP_UITEST_TOKEN_FROM:-}"
 releases="${PBS_MACKUP_REPOSITORY:-0x23me/pbs-mackup}"
 user="${PBS_MACKUP_UITEST_USER:-test}"
-utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
+utm="$here/../ui-test/utm"
 remote="/tmp/pbs-mackup-update"
 bundle_id="me.0x23.pbs-mackup"
 work="$PWD/.build/update-vm/released"
@@ -32,6 +34,8 @@ state="$work/state"
 
 say() { printf '\n== %s\n' "$*"; }
 ssh_options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+# VMs on another Mac (PBS_MACKUP_UITEST_VM_HOST) are reached through it.
+[ -z "${PBS_MACKUP_UITEST_VM_HOST:-}" ] || ssh_options+=(-o "ProxyJump=$PBS_MACKUP_UITEST_VM_HOST")
 vm() { ssh "${ssh_options[@]}" "$user@$host" "$@"; }
 desktop() { vm "sudo -n launchctl asuser $uid sudo -n -u $user $*"; }
 token() { bash -c "$token_from"; }
@@ -60,14 +64,14 @@ start() {
     (cd "$results/download" && shasum -a 256 -c "PBSMackup-$version.zip.sha256")
 
     say "clone and start the VM"
-    "$utmctl" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
+    "$utm" status "$base" | grep -q stopped || { echo "the base VM \"$base\" must be stopped" >&2; exit 1; }
     # Not a name the UI test's own runs use: those delete what they find under theirs.
     clone="mackup-released-test-$stamp"
-    "$utmctl" clone "$base" --name "$clone"
-    "$utmctl" start "$clone"
+    "$utm" clone "$base" --name "$clone"
+    "$utm" start "$clone"
     host=""
     for _ in $(seq 60); do
-        host="$("$utmctl" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+        host="$("$utm" ip-address "$clone" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
         [ -z "$host" ] || break
         sleep 5
     done
@@ -154,8 +158,8 @@ end() {
     installed > "$results/installed-version.txt" 2>/dev/null || true
     say "search the evidence for the token"
     ./Scripts/ui-test/search-token "$results" --token-from "$token_from" || echo "THE EVIDENCE HOLDS THE TOKEN" >&2
-    "$utmctl" stop "$clone" --kill >/dev/null 2>&1 || true
-    "$utmctl" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
+    "$utm" stop "$clone" --kill >/dev/null 2>&1 || true
+    "$utm" delete "$clone" >/dev/null 2>&1 || echo "could not delete the clone \"$clone\"" >&2
     rm -f "$state"
     say "left on the server: the backup group host/$backup_name in $namespace, unless the token may delete it  ($results)"
 }
@@ -166,5 +170,5 @@ case "${1:-}" in
     after) [ $# -eq 2 ] || { echo "after takes the version that was published since" >&2; exit 2; }; after "$2" ;;
     vm) load; shift; vm "$@" ;;
     end) end ;;
-    *) sed -n '2,18s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) sed -n '2,20s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

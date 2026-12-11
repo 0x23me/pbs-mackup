@@ -20,6 +20,7 @@ A run takes about four minutes. Options go after the recipe name, for example
 | `--tests <which>` | `journeys`, `smoke` (the menu opens; the token arrives), or one test such as `JourneyTests/test1SetUp` | `journeys` |
 | `--host <address>` | run on a Mac that is already up, instead of a fresh clone | |
 | `--base <name>` | the UTM VM to clone | `mackup-uitest-base` |
+| `--vm-host <ssh host>` | the Mac whose UTM holds the base VM, see [VMs on another Mac](#vms-on-another-mac) | `$PBS_MACKUP_UITEST_VM_HOST`, else this Mac |
 | `--keep` | keep the clone when the run failed, to look at it | |
 | `--repository <repo>` | the PBS repository, `user@realm!token@host:datastore` | `$PBS_MACKUP_UITEST_REPOSITORY` |
 | `--namespace <name>` | the namespace the test backs up to | `$PBS_MACKUP_UITEST_NAMESPACE` |
@@ -56,6 +57,25 @@ journey, the later journeys skipped and the run tool's log among the results.
 
 Results add up: each run leaves about 150 MB in `.build/ui-test`. Delete old ones when they
 are in the way.
+
+### VMs on another Mac
+
+The VMs can run on another Mac, a Mac mini say, while this Mac builds the app and the tests:
+`--vm-host <ssh host>`, or `PBS_MACKUP_UITEST_VM_HOST`. The clone is made and started there,
+and this Mac reaches it through that Mac (`ProxyJump`). That Mac needs:
+
+- UTM 5 with the base VM, stopped, and this Mac's SSH key in its `authorized_keys`.
+- A user logged in at its screen, and Terminal allowed to control UTM. macOS asks for that
+  the first time a script in Terminal controls UTM; `make-base-vm` run in Terminal there
+  asks it. From SSH, utmctl gets error -1743, so `Scripts/ui-test/utm` passes the calls to a
+  Terminal window it opens there, which closes after ten minutes without a call.
+- The base VM made there, with this Mac's public key too:
+  `PBS_MACKUP_UITEST_PUBKEY=<file with both keys> Scripts/ui-test/make-base-vm <image.ipsw>`,
+  in Terminal on that Mac. Full Disk Access is then granted from this Mac, the same way, with
+  `PBS_MACKUP_UITEST_VM_HOST` set.
+
+macOS runs two macOS VMs at a time on one Mac. A run needs one; a second run, or a base VM
+being made, can take the other.
 
 ## The server
 
@@ -133,17 +153,20 @@ When macOS or Xcode in it are too old, or it is lost:
    installs macOS, creates the user without Setup Assistant, makes the settings above, copies
    Xcode in and shuts the VM down. About 40 minutes, unattended. Run again after a failure, it
    goes on where it stopped.
-3. **Full Disk Access (owner, by hand, once per base VM)**: macOS lets only a person at the
-   screen grant it.
-   1. Start `mackup-uitest-base` in UTM.
-   2. On the host: `Scripts/ui-test/install-for-access` copies the signed app into the VM and
-      opens it.
-   3. In the VM: open the app's menu, press "Open Full Disk Access Settings", and turn on
-      PBS Mackup in the list. Where macOS asks for the password, leave it empty.
-   4. On the host: `Scripts/ui-test/install-for-access --remove` quits the app, removes it
-      with its preferences and group container, and shuts the VM down.
+3. **Full Disk Access (once per base VM)**: macOS takes it only from the screen, in System
+   Settings. A UI test does that the way a person would: it opens the list from the app's
+   menu, switches on PBS Mackup and confirms. macOS asks for the login password there; the
+   test user has none, so the test only presses the button.
+   1. Start `mackup-uitest-base` in UTM and wait for its desktop:
+      `utmctl start mackup-uitest-base`, then `utmctl ip-address mackup-uitest-base`.
+   2. `Scripts/ui-test/run --host <address> --tests BaseVMTests/testGrantFullDiskAccess`
+      installs the signed app in it and runs that one test. It passes when the app's menu no
+      longer shows the Full Disk Access row.
+   3. `Scripts/ui-test/install-for-access --remove` quits the app, removes it with its
+      preferences and group container, and shuts the VM down.
 
    macOS remembers the permission for the app's signature, so later builds signed the same way
-   have it too.
+   have it too. By hand it is `Scripts/ui-test/install-for-access`, then the app's menu,
+   "Open Full Disk Access Settings", and the switch for PBS Mackup.
 4. `just ui-test --tests smoke` checks the new base: it passes when a clone boots to the
    desktop and the tests can open the app's menu.

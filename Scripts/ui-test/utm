@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# utmctl, on this Mac or on the Mac that PBS_MACKUP_UITEST_VM_HOST names (an SSH host).
+#
+#   Scripts/ui-test/utm <utmctl arguments>
+#
+# On another Mac utmctl can't run from SSH: macOS lets a program control UTM only with the
+# user's consent, and SSH has no screen to ask on (error -1743). Terminal there can have it,
+# once a person allowed it. So this starts a Terminal window there that takes up the calls: each
+# call leaves its arguments in a spool folder and waits for the output and the exit status. The
+# window closes after ten minutes without a call.
+set -euo pipefail
+vm_host="${PBS_MACKUP_UITEST_VM_HOST:-}"
+[ -n "$vm_host" ] || exec /Applications/UTM.app/Contents/MacOS/utmctl "$@"
+
+exec ssh -o BatchMode=yes -o ConnectTimeout=10 "$vm_host" "bash -s -- $(printf '%q ' "$@")" <<'REMOTE'
+set -euo pipefail
+spool="$HOME/Library/Caches/pbs-mackup-utm"
+mkdir -p "$spool"
+serving() { [ -f "$spool/pid" ] && kill -0 "$(cat "$spool/pid")" 2>/dev/null; }
+
+if ! serving; then
+    cat > "$spool/serve.command" <<'SERVE'
+#!/bin/bash
+spool="$HOME/Library/Caches/pbs-mackup-utm"
+echo $$ > "$spool/pid"
+printf '\e]0;utmctl for Scripts/ui-test/utm\a'
+echo "Runs utmctl for Scripts/ui-test/utm on another Mac. Closes after ten minutes without a call."
+shopt -s nullglob
+idle=0
+while [ $idle -lt 1200 ]; do
+    for request in "$spool"/*.request; do
+        call="${request%.request}"
+        mv "$request" "$call.running" 2>/dev/null || continue
+        echo "$(date +%T) utmctl $(tr '\0' ' ' < "$call.running")"
+        xargs -0 /Applications/UTM.app/Contents/MacOS/utmctl < "$call.running" > "$call.output" 2>&1
+        echo $? > "$call.status.new" && mv "$call.status.new" "$call.status"
+        rm -f "$call.running"
+        idle=0
+    done
+    sleep 0.5
+    idle=$((idle + 1))
+done
+rm -f "$spool/pid"
+# Terminal keeps a window whose shell ended; close this one once it has.
+tty="$(tty)"
+nohup osascript -e "delay 1" -e "tell application \"Terminal\" to close (every window whose tty of selected tab is \"$tty\")" > /dev/null 2>&1 &
+SERVE
+    chmod +x "$spool/serve.command"
+    open -g -a Terminal "$spool/serve.command"
+    for _ in $(seq 40); do serving && break; sleep 0.5; done
+    serving || { echo "utmctl did not start in Terminal on $(hostname -s)" >&2; exit 1; }
+fi
+
+call="$spool/$(uuidgen)"
+printf '%s\0' "$@" > "$call.new"
+mv "$call.new" "$call.request"
+for _ in $(seq 2400); do
+    [ -f "$call.status" ] && break
+    sleep 0.25
+done
+[ -f "$call.status" ] || { rm -f "$call".*; echo "utmctl in Terminal on $(hostname -s) did not answer within 10 minutes" >&2; exit 1; }
+cat "$call.output"
+status="$(cat "$call.status")"
+rm -f "$call".*
+exit "$status"
+REMOTE

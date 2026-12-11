@@ -10,10 +10,11 @@ cd "$(dirname "$0")/../.."
 name="${PBS_MACKUP_UITEST_BASE:-mackup-uitest-base}"
 user="${PBS_MACKUP_UITEST_USER:-test}"
 id="${PBS_MACKUP_BUNDLE_ID:-me.0x23.pbs-mackup}"
-utmctl=/Applications/UTM.app/Contents/MacOS/utmctl
-host="$("$utmctl" ip-address "$name" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
+host="$(Scripts/ui-test/utm ip-address "$name" 2>/dev/null | grep -E '^[0-9]+\.' | head -1 || true)"
 [ -n "$host" ] || { echo "\"$name\" has no address: start it in UTM and wait for its desktop" >&2; exit 1; }
 options=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+# VMs on another Mac (PBS_MACKUP_UITEST_VM_HOST) are reached through it.
+[ -z "${PBS_MACKUP_UITEST_VM_HOST:-}" ] || options+=(-o "ProxyJump=$PBS_MACKUP_UITEST_VM_HOST")
 vm() { ssh "${options[@]}" "$user@$host" "$@"; }
 
 if [ "${1:-}" = --remove ]; then
