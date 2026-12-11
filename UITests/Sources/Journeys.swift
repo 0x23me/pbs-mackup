@@ -225,10 +225,21 @@ enum TestFolder {
         try? files.removeItem(at: folder)
         try files.createDirectory(at: folder.appendingPathComponent("Letters"), withIntermediateDirectories: true)
         try notes.write(to: folder.appendingPathComponent(restored))
+        // macOS marks most documents as tracked (UF_TRACKED). The file restored in journey 3,
+        // and the check after each backup, must cope with one.
+        try setTracked(folder.appendingPathComponent(restored))
         try Data("Dear reader,\nthis is a test.\n".utf8).write(to: folder.appendingPathComponent("Letters/letter.txt"))
         try Data("a,b\n1,2\n".utf8).write(to: folder.appendingPathComponent("table.csv"))
         try writeRandom(to: folder.appendingPathComponent("data.bin"), megabytes: 1)
         try? files.removeItem(at: expectedRuns)
+    }
+
+    static func setTracked(_ url: URL) throws {
+        guard chflags(url.path, UInt32(UF_TRACKED)) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_flags & UInt32(UF_TRACKED) != 0 else {
+            throw POSIXError(.EPERM, userInfo: [NSLocalizedDescriptionKey: "\(url.lastPathComponent) didn't take UF_TRACKED"])
+        }
     }
 
     static func writeRandom(to url: URL, megabytes: Int) throws {

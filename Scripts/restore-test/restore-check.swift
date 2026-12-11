@@ -292,6 +292,9 @@ func seed(home: String) {
     dir("locked-folder")
     text("locked-folder/inside.txt", "in a locked folder\n")
     chflags(path("locked-folder/inside.txt"), UInt32(UF_IMMUTABLE))
+    // Document tracking, which macOS sets on most documents: restored, without the flag.
+    text("tracked.txt", "tracked by document ID, and hidden\n")
+    chflags(path("tracked.txt"), UInt32(UF_TRACKED) | UInt32(UF_HIDDEN))
 
     // ACLs, as Desktop and Documents have them, and an inherited one.
     text("acl-deny-delete.txt", "everyone deny delete\n")
