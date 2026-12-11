@@ -53,6 +53,9 @@ final class SettingsModel: ObservableObject {
     /// Untrusted server certificate awaiting the user's confirmation.
     @Published var unconfirmed: ServerCertificate.Info?
     private var confirmedFingerprint: String?
+    /// Set once the server accepts a connection while this Mac has no key: asks the user to
+    /// create or import one, which they could otherwise only find on the Encryption Key tab.
+    @Published var offeringKey = false
     /// A key created here needs a recovery copy before setup can finish.
     @Published var keyIsNew = false
     @Published var recoveryExported = false
@@ -279,6 +282,7 @@ final class SettingsModel: ObservableObject {
             accepted = asked
             message = "The server accepted the connection."
             await refreshStatus()
+            if status?.key.present == false { offeringKey = true }
         }
     }
 
@@ -451,6 +455,14 @@ struct SettingsView: View {
             Button("Cancel", role: .cancel) { model.unconfirmed = nil }
         } message: {
             Text("PBS Mackup cannot verify it with the certificate authorities that macOS ships with. That is so for a certificate the server made for itself, and for one from an authority of your own, even one your Keychain trusts. Compare this fingerprint with the one on the server's dashboard:\n\n\(model.unconfirmed?.fingerprint ?? "")")
+        }
+        .alert("Create an encryption key?", isPresented: $model.offeringKey) {
+            Button("Create New Key") { model.tab = .key; Task { await model.createKey() } }
+                .accessibilityIdentifier("keyPrompt.create")
+            Button("Import Existing Key…") { model.tab = .key; Task { await model.importKey() } }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text("Backups are encrypted on this Mac, and it has no key yet. Create a new one, or import the recovery copy of the key that this Mac's backups already use.")
         }
         .task { await model.load() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

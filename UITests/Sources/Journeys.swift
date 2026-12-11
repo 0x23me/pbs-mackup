@@ -51,9 +51,9 @@ final class JourneyTests: UITestCase {
             }
             XCTAssertEqual(text("settings.message"), "The server accepted the connection.")
         }
-        step("Create a key") {
-            showSettingsTab("Encryption Key")
-            press("settings.createKey")
+        step("Create a key from the prompt") {
+            // With no key yet, the accepted connection asks for one and shows the Encryption Key tab.
+            press("keyPrompt.create", timeout: 15)
             find("settings.saveRecoveryFile", timeout: 60)
             XCTAssertEqual(text("settings.keyMessage"), "")
         }

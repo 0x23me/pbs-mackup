@@ -8,7 +8,8 @@ The app lives in the menu bar. Settings has three tabs:
    own CA, even when your Keychain trusts it. Nothing is saved until the server has accepted
    the connection.
 2. **Encryption Key.** Make a key, then save the recovery file or print the paper key and keep
-   it somewhere that isn't this Mac. The key is random, not a password: the app makes it and
+   it somewhere that isn't this Mac. When the server accepts the connection and this Mac has
+   no key yet, the app asks whether to make one or import one, and opens this tab. The key is random, not a password: the app makes it and
    keeps it in your Keychain, so backups run without asking. Without the key or that copy
    nobody can read the backups, you included. After a reinstall, import the copy. Saving the recovery file, printing the
    paper key and replacing the key ask for Touch ID or your password. A key file that has a
