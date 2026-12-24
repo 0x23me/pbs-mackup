@@ -31,7 +31,7 @@
 #
 # Actions are pinned to commit SHAs, not movable tags.
 #
-# Secrets (for `build`, except SPARKLE_PRIVATE_KEY for `appcast` and TAP_TOKEN for `publish`):
+# Secrets (for `build`, except SPARKLE_PRIVATE_KEY for `appcast` and TAP_KEY for `publish`):
 #   DEVELOPER_ID_CERTIFICATE           Developer ID Application cert + key, .p12, base64
 #   DEVELOPER_ID_CERTIFICATE_PASSWORD  password of that .p12
 #   NOTARY_KEY                         App Store Connect API key, contents of AuthKey_….p8
@@ -42,7 +42,8 @@
 #   SPARKLE_PRIVATE_KEY                private key for updates, as `swift Scripts/appcast.swift key`
 #                                      wrote it, stored in the environment `updates`
 #                                      (docs/updates.md). Required.
-#   TAP_TOKEN                          token that can push to 0x23me/homebrew-tap; without it the
+#   TAP_KEY                            private half of a deploy key that can push to
+#                                      0x23me/homebrew-tap and nothing else; without it the
 #                                      cask is only kept as a run artifact
 name: Release
 
@@ -350,11 +351,16 @@ jobs:
 
       - name: Update the Homebrew tap
         env:
-          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+          TAP_KEY: ${{ secrets.TAP_KEY }}
         run: |
-          [ -n "$TAP_TOKEN" ] || { echo "::warning::no TAP_TOKEN; copy pbs-mackup.rb from the run's artifact into the tap"; exit 0; }
+          [ -n "$TAP_KEY" ] || { echo "::warning::no TAP_KEY; copy pbs-mackup.rb from the run's artifact into the tap"; exit 0; }
           tap="$RUNNER_TEMP/tap"
-          git clone --depth=1 "https://x-access-token:$TAP_TOKEN@github.com/0x23me/homebrew-tap.git" "$tap"
+          (umask 077; printf '%s\n' "$TAP_KEY" > "$RUNNER_TEMP/tap-key")
+          trap 'rm -f "$RUNNER_TEMP/tap-key"' EXIT
+          # GitHub's own host key, from https://api.github.com/meta
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known-hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known-hosts"
+          git clone --depth=1 git@github.com:0x23me/homebrew-tap.git "$tap"
           cp dist/pbs-mackup.rb "$tap/Casks/pbs-mackup.rb"
           cd "$tap"
           git config user.name "github-actions[bot]"
