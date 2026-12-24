@@ -158,6 +158,13 @@ final class JourneyTests: UITestCase {
             chooseFromMenu("menu.backUpNow")
             let cancel = element("menu.cancelBackup", .button)
             wait("Cancel Backup to appear", timeout: 60, every: 0.1) { cancel.exists }
+            // The big file is all there is to upload, so the bar goes by its 64 GB.
+            let amount = app.staticTexts.matching(NSPredicate(format: "value CONTAINS ' of about ' OR label CONTAINS ' of about '")).firstMatch
+            wait("the menu to say how much of the changed files is done", timeout: 20, every: 0.2) { amount.exists }
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = "a running backup"
+            shot.lifetime = .keepAlways
+            add(shot)
             click(cancel)
             TestFolder.expect("cancelled")
             XCTAssertTrue(element("menu.backUpNow", .button).waitForExistence(timeout: 120), "the backup didn't stop after Cancel Backup")

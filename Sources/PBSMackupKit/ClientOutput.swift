@@ -10,14 +10,25 @@ public struct ClientOutput {
         public let bytesUploaded: Int64
         /// Bytes sent over the network so far; nil from clients that don't report it.
         public var bytesSent: Int64? = nil
+        /// Contents of new and changed files read so far; nil from clients that don't report it.
+        public var bytesRead: Int64? = nil
+        public var bytesReused: Int64? = nil
         public let path: String
         public let elapsed: Double
+
+        /// `bytesRead` without what is still on its way to the server: the client reads ahead, by
+        /// a lot on a slow line.
+        public var bytesDone: Int64? {
+            guard let bytesRead, let bytesReused else { return nil }
+            return max(0, bytesRead - max(0, bytesProcessed - bytesReused - bytesUploaded))
+        }
     }
 
     private struct Record: Decodable {
         let type: String
         let entries: Int?
         let bytes_processed: Int64?
+        let bytes_read: Int64?
         let bytes_reused: Int64?
         let bytes_uploaded: Int64?
         let bytes_sent: Int64?
@@ -48,7 +59,8 @@ public struct ClientOutput {
             if record.type == "progress" {
                 progress = ProgressRecord(entries: record.entries ?? 0, bytesProcessed: record.bytes_processed ?? 0,
                                           bytesUploaded: record.bytes_uploaded ?? 0, bytesSent: record.bytes_sent,
-                                          path: record.path ?? "", elapsed: record.elapsed ?? 0)
+                                          bytesRead: record.bytes_read,
+                                          bytesReused: record.bytes_reused, path: record.path ?? "", elapsed: record.elapsed ?? 0)
                 return true
             }
             if let name = record.snapshot { snapshot = name }

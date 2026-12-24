@@ -408,7 +408,8 @@ to `tmutil` only when it is a date as `tmutil` gives one (`2026-11-12-140005`). 
 | `start`, `trigger` | when it started and whether `scheduled` or `manual` |
 | `progress.step` | `preparing`, `backing up`, `checking` or `cleaning up` |
 | `progress.entries`, `bytesProcessed`, `bytesUploaded` | counts so far |
-| `progress.expectedBytes` | what the last successful run processed; absent on a first run |
+| `progress.bytesDone` | contents of new and changed files that are read and at the server so far |
+| `progress.bytesToRead` | the size of all new and changed files, 100% of the progress bar; an estimate, counted while the backup already runs and absent until then. The bar shows no percentage while it is absent or once `bytesDone` is past it |
 | `progress.path` | the entry being read, relative to its folder |
 | `progress.processed`, `uploaded`, `elapsed` | the same amounts as text |
 | `progress.speed`, `bitsPerSecond` | the upload speed over the last ten seconds, as text (`0.85 Gbit/s`, below a tenth of a gigabit `42 Mbit/s`) and as a number; counted from what goes over the network after compression; absent while next to nothing is sent |

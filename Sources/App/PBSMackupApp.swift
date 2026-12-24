@@ -352,10 +352,9 @@ struct StatusMenu: View {
                         .accessibilityIdentifier(line.id)
                 }
                 if model.status == .running {
-                    // Determinate if a previous backup gives the expected size; indeterminate otherwise.
-                    if let progress = model.state.running?.progress, let done = progress.bytesProcessed,
-                       let expected = progress.expectedBytes, expected > 0 {
-                        ProgressView(value: min(Double(done), Double(expected)), total: Double(expected)).padding(.top, 4)
+                    // Counts only new and changed files; indeterminate while their size is unknown.
+                    if let fraction = model.state.running?.progress.fraction {
+                        ProgressView(value: fraction).padding(.top, 4)
                     } else {
                         ProgressView().progressViewStyle(.linear).padding(.top, 4)
                     }
@@ -438,8 +437,8 @@ struct StatusMenu: View {
             lines.append("No configuration at \(Paths.config.path).")
         case .running:
             if let progress = state.running?.progress {
-                if let processed = progress.processed, let uploaded = progress.uploaded {
-                    lines.append("\(processed) processed, \(uploaded) uploaded" + (progress.elapsed.map { " in \($0)" } ?? ""))
+                if let amounts = progress.amounts {
+                    lines.append(amounts)
                     if let speed = progress.speed { lines.append("Uploading at \(speed)") }
                     if let path = progress.path, !path.isEmpty {
                         file = lines.count

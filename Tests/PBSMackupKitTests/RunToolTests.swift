@@ -165,7 +165,7 @@ private let stub = #"""
         /* A backup that lacks a.txt: the snapshot the run reads from still has it, a restore finds nothing. */
         if (mode && !strcmp(mode, "lose")) { snprintf(path, sizeof path, "%s/Source/a.txt", home); unlink(path); }
         fprintf(stderr, "Starting backup: [test]:host/test-mac/2026-01-02T03:04:05Z\n");
-        puts("{\"type\":\"progress\",\"entries\":2,\"bytes_processed\":10,\"bytes_uploaded\":4,\"path\":\"a.txt\",\"elapsed\":0.1}");
+        puts("{\"type\":\"progress\",\"entries\":2,\"bytes_processed\":10,\"bytes_read\":4,\"bytes_reused\":6,\"bytes_uploaded\":4,\"path\":\"a.txt\",\"elapsed\":0.1}");
         puts("{\"type\":\"result\",\"ok\":true,\"snapshot\":\"host/test-mac/2026-01-02T03:04:05Z\",\"namespace\":\"test\",\"entries\":2,\"bytes_processed\":10,\"bytes_reused\":6,\"bytes_uploaded\":4,\"skipped_placeholders\":[],\"skipped_placeholder_count\":0,\"time_machine_excluded\":0,\"warnings\":[],\"duration\":0.1}");
         return 0;
     }

@@ -133,7 +133,13 @@ public final class Runner {
         defer { try? FileManager.default.removeItem(at: Paths.settingsManifest) }
 
         var output = ClientOutput()
-        let status = backup(root: root, client: client, changed: plan.base, manifest: manifest, output: &output)
+        let size = ChangedSize(config.sources.map { source in
+            let path = realPath(source)
+            return .init(folder: root + path, since: state.previousBackup(of: Config.archiveName(for: path)))
+        }, changes: plan.changes, prefix: root, excludes: config.excludes)
+        let status = backup(root: root, client: client, changed: plan.base, size: size, manifest: manifest, output: &output)
+        if let estimate = size.bytes { log("new and changed files: about \(estimate) bytes, \(output.progress?.bytesRead ?? 0) read at the last report") }
+        size.stop()
         changes = output.result.changeList.flatMap { $0.hasPrefix("ignored") ? "everything read: the client \($0)" : nil } ?? plan.note
         if isCancelled {
             return finish(.cancelled, reason: nil, step: nil, frozen: frozen, output: output)
@@ -302,25 +308,25 @@ public final class Runner {
 
     /// Writes the folders changed since the last good run for the client to read. `base` is
     /// the backup time the list is relative to; nil means read everything, with `note` saying why.
-    private func changedFolders(root: String, settings: String) -> (base: String?, note: String) {
-        if readEverything { return (nil, "everything read: asked to") }
-        guard let base = state.changeBase else { return (nil, "everything read: no earlier backup to build on") }
-        if let overdue = Runner.fullReadOverdue(state, now: start) { return (nil, "everything read: \(overdue)") }
-        guard base.settings == settings else { return (nil, "everything read: folders, exclusions or the client changed") }
-        guard let time = base.snapshot.split(separator: "/").last else { return (nil, "everything read: no earlier backup to build on") }
+    private func changedFolders(root: String, settings: String) -> (base: String?, changes: ChangeLog.Changes?, note: String) {
+        if readEverything { return (nil, nil, "everything read: asked to") }
+        guard let base = state.changeBase else { return (nil, nil, "everything read: no earlier backup to build on") }
+        if let overdue = Runner.fullReadOverdue(state, now: start) { return (nil, nil, "everything read: \(overdue)") }
+        guard base.settings == settings else { return (nil, nil, "everything read: folders, exclusions or the client changed") }
+        guard let time = base.snapshot.split(separator: "/").last else { return (nil, nil, "everything read: no earlier backup to build on") }
         let roots = config.sources.map(realPath)
         switch ChangeLog.changes(below: roots, since: base.position, marker: Paths.changeMarker) {
         case .unusable(let reason):
-            return (nil, "everything read: \(reason)")
+            return (nil, nil, "everything read: \(reason)")
         case .changes(let found):
             do {
                 try FileManager.default.createDirectory(at: Paths.guarded, withIntermediateDirectories: true)
                 try found.records(prefix: root).write(to: Paths.changedFolders, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Paths.changedFolders.path)
             } catch {
-                return (nil, "everything read: \(error.localizedDescription)")
+                return (nil, nil, "everything read: \(error.localizedDescription)")
             }
-            return (String(time), "\(found.folders.union(found.subtrees).count) changed folders read, the rest taken over from \(base.snapshot)")
+            return (String(time), found, "\(found.folders.union(found.subtrees).count) changed folders read, the rest taken over from \(base.snapshot)")
         }
     }
 
@@ -375,7 +381,7 @@ public final class Runner {
         return arguments
     }
 
-    private func backup(root: String, client: Client, changed base: String?, manifest: URL?, output: inout ClientOutput) -> Int32 {
+    private func backup(root: String, client: Client, changed base: String?, size: ChangedSize, manifest: URL?, output: inout ClientOutput) -> Int32 {
         let arguments = Runner.backupArguments(config: config, root: root, changed: base, manifest: manifest)
         log("client: \(client.executable.path) \(arguments.joined(separator: " "))")
 
@@ -403,17 +409,17 @@ public final class Runner {
                 // Progress records arrive every second; they go to the state file, not the log.
                 guard output.read(line) else { log(line); continue }
                 if let progress = output.progress {
-                    let bytes = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
                     let seconds = Int(progress.elapsed)
-                    let expected = state.lastSuccess?.result.bytesProcessed
                     // Bytes on the wire; older clients only report bytes uploaded.
                     let speed = upload.add(bytes: progress.bytesSent ?? progress.bytesUploaded, at: progress.elapsed)
+                    // A chunk moves from read to on its way at once, which could take the bar back.
+                    let done = progress.bytesDone.map { max($0, state.running?.progress.bytesDone ?? 0) }
                     state.running?.progress = Progress(
-                        step: .backingUp, processed: bytes(progress.bytesProcessed), uploaded: bytes(progress.bytesUploaded),
+                        step: .backingUp, processed: Progress.text(progress.bytesProcessed), uploaded: Progress.text(progress.bytesUploaded),
                         elapsed: seconds < 90 ? "\(seconds) s" : "\(seconds / 60) min", entries: progress.entries,
                         bytesProcessed: progress.bytesProcessed, bytesUploaded: progress.bytesUploaded,
                         speed: speed.flatMap(UploadSpeed.text), bitsPerSecond: speed,
-                        expectedBytes: expected, path: progress.path, updated: Date())
+                        bytesDone: done, bytesToRead: size.bytes, path: progress.path, updated: Date())
                     save()
                 }
             }

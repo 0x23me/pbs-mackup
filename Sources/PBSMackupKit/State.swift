@@ -92,11 +92,30 @@ public struct Progress: Codable, Equatable {
     /// Recent upload speed, as text ("0.85 Gbit/s") and in bit/s; nil while almost idle.
     public var speed: String?
     public var bitsPerSecond: Double?
-    /// Total bytes of the last successful run, used as 100% of the progress bar. Nil on first run.
-    public var expectedBytes: Int64?
+    /// Contents of new and changed files that are read and at the server so far.
+    public var bytesDone: Int64?
+    /// Estimated size of all new and changed files (`ChangedSize`); nil until it is counted.
+    public var bytesToRead: Int64?
     /// Current entry, relative to its backup folder.
     public var path: String?
     public var updated: Date
+
+    /// How far the run is through the new and changed files, 0 to 1. Nil while their size is not
+    /// known, and once more is done than estimated: a full bar would say the run is done.
+    public var fraction: Double? {
+        guard let bytesDone, let bytesToRead, bytesToRead > 0, bytesDone <= bytesToRead else { return nil }
+        return Double(bytesDone) / Double(bytesToRead)
+    }
+
+    /// The amounts for the menu; nil before the client's first report.
+    public var amounts: String? {
+        guard let processed, let uploaded else { return nil }
+        let time = elapsed.map { " in \($0)" } ?? ""
+        guard fraction != nil, let bytesDone, let bytesToRead else { return "\(processed) processed, \(uploaded) uploaded\(time)" }
+        return "\(Progress.text(bytesDone)) of about \(Progress.text(bytesToRead)) done, \(uploaded) uploaded\(time)"
+    }
+
+    static func text(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }
 
 public struct Running: Codable, Equatable {
@@ -204,6 +223,15 @@ public struct State: Codable, Equatable {
         state.history = Array(old.history.compactMap(fromThePast).suffix(100))
         state.localSnapshot = old.localSnapshot.flatMap { LocalSnapshot.isDate($0) ? $0 : nil }
         return state
+    }
+
+    /// When the run began whose backup the client compares `archive` with. Nil if that backup
+    /// doesn't have it. A backup that failed its check counts: it is on the server.
+    func previousBackup(of archive: String) -> Date? {
+        guard let previous = [last, lastSuccess].compactMap({ $0 }).first(where: { $0.snapshot != nil }) else { return nil }
+        // An archive is split in two on the server: `x.pxar` is `x.mpxar` and `x.ppxar`.
+        let contents = archive.dropLast("pxar".count) + "ppxar"
+        return previous.result.archives.contains { $0.name == contents } ? previous.start : nil
     }
 
     public mutating func finish(_ record: RunRecord) {
